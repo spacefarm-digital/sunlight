@@ -257,6 +257,15 @@ enum LiveWindowsWire {
         return message(shadow, data)
     }
 
+    /// The window a shadow request (`shadow`) is for, read back out of its bytes: the driver keeps
+    /// the windows whose shadow the add-on declined by it, so each is probed only once instead of
+    /// once per lease. The message is the length, the opcode, then the id packed first.
+    static func shadowWindowID(_ data: Data) -> CGWindowID? {
+        guard data.count >= 7, data[2] == shadow,
+              Int(Int16(data[0]) | Int16(data[1]) << 8) == data.count - 2 else { return nil }
+        return data.subdata(in: 3..<7).withUnsafeBytes { $0.loadUnaligned(as: CGWindowID.self) }
+    }
+
     struct Window: Equatable {
         let id: CGWindowID
         let transform: CGAffineTransform

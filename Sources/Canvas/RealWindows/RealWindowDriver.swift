@@ -45,9 +45,13 @@ final class RealWindowDriver: @unchecked Sendable {
     /// A shape request the add-on answered with a status, logged once; the rest are still sent (a window
     /// gone by the time the request lands answers the same, and the next tile may well be shaped).
     private var shapeDeclinedLogged = false
-    /// A shadow request the add-on answered with a status: logged once per lease, then no more are
-    /// sent on it. Shadows are cosmetic; the frames go on. Worker only.
-    private var shadowDeclined = false
+    /// The windows whose shadow request the add-on answered with a status: logged once per window,
+    /// then no more are sent for it — across leases, until the window is gone (`pruneShadowDeclined`).
+    /// A window the add-on won't shadow (an Electron window's shadow isn't the standard kind) was
+    /// otherwise re-probed and re-logged on every lease, hundreds of times a day. Guarded by `lock`:
+    /// read on the main thread by `CanvasController.show`, written on the worker. Shadows are
+    /// cosmetic; the frames go on.
+    private var shadowDeclinedIDs: Set<CGWindowID> = []
     /// The same for an alpha request (sunlight-40). Worker only.
     private var alphaDeclined = false
     private let socketPath: String
@@ -79,20 +83,41 @@ final class RealWindowDriver: @unchecked Sendable {
             throw LiveWindowsError.protocolError("Live-window addition is unavailable")
         }
         connection = socket
-        shadowDeclined = false
         alphaDeclined = false
         return socket
     }
 
-    /// A shadow request on the lease in hand, when the add-on has shadows and hasn't declined one on
-    /// this lease. Nothing is thrown: a refusal is logged, a socket error ends the lease as the next
-    /// frame will find. Worker only.
+    /// Whether the add-on has declined a shadow request for this window and one is not sent again:
+    /// asked on any thread (the main thread, to skip the shadow ease in `show()` altogether).
+    func isShadowDeclined(_ id: CGWindowID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return shadowDeclinedIDs.contains(id)
+    }
+
+    /// Forgets the windows the add-on won't shadow that are no longer alive, so the set doesn't grow
+    /// with every window ever opened — and a future window the server numbers alike isn't mistaken
+    /// for a declined one. The canvas calls it from its listing reconcile, with every window it
+    /// still knows.
+    func pruneShadowDeclined(keeping alive: Set<CGWindowID>) {
+        lock.lock(); shadowDeclinedIDs.formIntersection(alive); lock.unlock()
+    }
+
+    /// Remembers a window whose shadow request the add-on declined. Worker only (and the tests).
+    func noteShadowDeclined(_ id: CGWindowID) {
+        lock.lock(); shadowDeclinedIDs.insert(id); lock.unlock()
+    }
+
+    /// A shadow request on the lease in hand, when the add-on has shadows and hasn't declined one
+    /// for this window. Nothing is thrown: a refusal is logged once, a socket error ends the lease
+    /// as the next frame will find. Worker only.
     private func sendShadow(_ data: Data, on leased: LiveWindowsConnection) {
-        guard shadowInDock, !shadowDeclined else { return }
+        guard shadowInDock else { return }
+        let id = LiveWindowsWire.shadowWindowID(data)
+        if let id, isShadowDeclined(id) { return }
         do {
             let status = try leased.request(data)
             if status != 0 {
-                shadowDeclined = true
+                if let id { noteShadowDeclined(id) }
                 Log.note("Rendering: the add-on declined a shadow request (\(LiveWindowsConnection.reason(for: status))); this window's seams are left to AppKit")
             }
         } catch {
@@ -354,7 +379,7 @@ final class RealWindowDriver: @unchecked Sendable {
             if let leased = try? lease(), shadowInDock {
                 for (i, shadow) in shadows.enumerated() {
                     sendShadow(shadow, on: leased)
-                    if shadowDeclined { break }
+                    if let id = LiveWindowsWire.shadowWindowID(shadow), isShadowDeclined(id) { break }
                     if i + 1 < shadows.count { Thread.sleep(forTimeInterval: interval) }
                 }
             }

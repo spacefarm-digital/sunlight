@@ -230,6 +230,12 @@ final class LiveWindowsWireTests: XCTestCase {
         XCTAssertTrue(LiveWindowsWire.shadowInDock(LiveWindowsWire.additionVersion))
         XCTAssertFalse(LiveWindowsWire.shadowInDock("sunlight-6"))
         XCTAssertFalse(LiveWindowsWire.shadowInDock(nil))
+        // The window a shadow request is for reads back out of its bytes; anything else doesn't.
+        XCTAssertEqual(LiveWindowsWire.shadowWindowID(bytes), 9)
+        XCTAssertNil(LiveWindowsWire.shadowWindowID(Data(bytes.dropLast())))
+        var wrongOpcode = bytes
+        wrongOpcode[2] = LiveWindowsWire.frame
+        XCTAssertNil(LiveWindowsWire.shadowWindowID(wrongOpcode))
     }
 
     func testAddOnVersionDecidesWhetherAHandoffNeedsALease() {

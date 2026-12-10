@@ -332,7 +332,7 @@ final class LiveWindowsConnectionTests: XCTestCase {
     /// request with `awaitFramed`; the requests the lease saw are returned once it has ended (the driver
     /// closing it, or `restore`). `version` nil: nothing answers the version request (a stock yabai
     /// would close).
-    private func leaseSeen(by version: String?, shadowStatus: UInt8 = 0,
+    private func leaseSeen(by version: String?, shadowStatus: UInt8 = 0, declinedWindow: CGWindowID? = nil,
                            exercise: (RealWindowDriver, _ awaitFramed: () -> Void) throws -> Void) throws -> [Data] {
         let path = "/tmp/sunbeam-test-\(UUID().uuidString).sock"
         let listener = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -379,7 +379,16 @@ final class LiveWindowsConnectionTests: XCTestCase {
                         var b = [UInt8](repeating: 0, count: Int(h[0]) | Int(h[1]) << 8)
                         guard recv(client, &b, b.count, MSG_WAITALL) == b.count else { break }
                         requests.value.append(Data(h + b))
-                        var status: UInt8 = b[0] == LiveWindowsWire.shadow ? shadowStatus : 0
+                        var status: UInt8 = 0
+                        if b[0] == LiveWindowsWire.shadow {
+                            // `declinedWindow`: only that window's shadows are refused, the rest accepted.
+                            if let declinedWindow {
+                                let id = LiveWindowsWire.shadowWindowID(Data(h + b)) ?? 0
+                                status = id == declinedWindow ? shadowStatus : 0
+                            } else {
+                                status = shadowStatus
+                            }
+                        }
                         _ = Darwin.send(client, &status, 1, 0)
                         // The first frame (or handoff), not a shadow: a test that eases shadows first then
                         // submits a frame waits for that frame to be served before it restores, or the
@@ -514,9 +523,9 @@ final class LiveWindowsConnectionTests: XCTestCase {
         XCTAssertEqual(requests, steps + [frame])
     }
 
-    /// A shadow request the add-on declines stops the rest on that lease, and nothing else: the frames
-    /// go on, and the ease completes.
-    func testADeclinedShadowStopsTheRestOnTheLeaseOnly() throws {
+    /// A shadow request the add-on declines stops the rest for that window, and nothing else: the frames
+    /// go on, the ease completes, and the window's later shadow (on the frame after) is not sent either.
+    func testADeclinedShadowStopsThatWindowsRestOnly() throws {
         let frame = try LiveWindowsWire.snapshot([], backdrop: 0, overlay: 0)
         let steps = [0.8, 0.4, 0].map { LiveWindowsWire.shadow(42, inactiveWeight: 0, activeWeight: Float($0)) }
         let requests = try leaseSeen(by: "sunlight-7", shadowStatus: 9) { driver, awaitFramed in
@@ -528,6 +537,36 @@ final class LiveWindowsConnectionTests: XCTestCase {
             XCTAssertTrue(driver.restore())
         }
         XCTAssertEqual(requests, [steps[0], frame, frame])
+    }
+
+    /// A decline is per window: another window's shadow on the same lease still goes out.
+    func testADeclinedShadowDoesNotStopAnotherWindows() throws {
+        let frame = try LiveWindowsWire.snapshot([], backdrop: 0, overlay: 0)
+        let refused = LiveWindowsWire.shadow(42, inactiveWeight: 0, activeWeight: 1)
+        let accepted = LiveWindowsWire.shadow(43, inactiveWeight: 1, activeWeight: 1)
+        let requests = try leaseSeen(by: "sunlight-7", shadowStatus: 9, declinedWindow: 42) { driver, awaitFramed in
+            let eased = expectation(description: "eased back")
+            driver.ease(shadows: [refused, refused], interval: 0.01) { eased.fulfill() }
+            wait(for: [eased], timeout: 3)
+            XCTAssertTrue(driver.isShadowDeclined(42))
+            XCTAssertFalse(driver.isShadowDeclined(43))
+            driver.submit(frame, shadow: accepted)
+            awaitFramed()
+            XCTAssertTrue(driver.restore())
+        }
+        XCTAssertEqual(requests, [refused, frame, accepted, frame])
+    }
+
+    /// The declined set is pruned to the windows still alive, so it doesn't grow without bound and a
+    /// future window the server numbers alike isn't skipped for a closed one's decline.
+    func testDeclinedShadowsArePrunedToLiveWindows() {
+        let driver = RealWindowDriver(socketPath: "/nonexistent")
+        driver.noteShadowDeclined(42)
+        driver.noteShadowDeclined(43)
+        XCTAssertTrue(driver.isShadowDeclined(42))
+        driver.pruneShadowDeclined(keeping: [43])
+        XCTAssertFalse(driver.isShadowDeclined(42))
+        XCTAssertTrue(driver.isShadowDeclined(43))
     }
 
     func testHandoffToAnOlderAddOnRaisesWithASecondRequest() throws {
