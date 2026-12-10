@@ -237,6 +237,92 @@ enum Spaces {
     }
 }
 
+/// What Sunlight does with a window that went into macOS's own full screen some way the key tap
+/// doesn't take (a video's full-screen button, `F` in a browser, View › Enter Full Screen, a game):
+/// nothing to the window. It stays in its full-screen Space, undisturbed, and its canvas place is
+/// kept until it leaves — leaving is what brings it back (`CanvasController.leftFullScreenSpace`).
+/// Forcing it back out fought the app mid-transition and blacked out the screen. The key tap's own
+/// full screen (the green button, ⌃⌘F) never comes through here: those are Sunlight's, taken on
+/// the canvas (`fillAndEnter`).
+enum NativeFullScreen {
+    enum Entry: Equatable {
+        /// In use, or on its way in: leave it — and the camera and activation — exactly as it is.
+        case leaveUndisturbed
+        /// Not in use: off the canvas, its place kept, until it leaves full screen.
+        case markAway
+    }
+
+    static func entry(isActiveProxy: Bool, isHandingOff: Bool) -> Entry {
+        isActiveProxy || isHandingOff ? .leaveUndisturbed : .markAway
+    }
+
+    /// Whether an entered window that isn't on the current Space's listing is in macOS's own full
+    /// screen rather than gone: a full-screen Space in front, or the window on one (in Mission
+    /// Control's overview neither is the front Space, so the window itself must be asked). While
+    /// true, nothing may conclude the window hid or closed, or bring the canvas forward.
+    static func staysEntered(fullScreenSpaceInFront: Bool, windowInFullScreenSpace: Bool) -> Bool {
+        fullScreenSpaceInFront || windowInFullScreenSpace
+    }
+
+    /// Whether `bounds` covers a whole display, as macOS's and Chromium's full-screen and
+    /// full-screen-transition (curtain) windows do: from the display's very top, under where the
+    /// menu bar would be. A normal window, however large, stays below the menu bar
+    /// (`visibleFrame.minY`), so a maximised ⌘N window never reads as one of these. A point or
+    /// two of slack each way for windows the server rounds.
+    static func coversDisplay(bounds: CGRect, display: CGRect) -> Bool {
+        bounds.minX <= display.minX + 1 && bounds.minY <= display.minY + 1
+            && bounds.width >= display.width - 2 && bounds.height >= display.height - 2
+    }
+
+    /// Whether a window announced while another is in use must be left alone, never taken in:
+    /// a full-screen Space is in front, the window itself is on one, the window in use is on
+    /// one (it is on its way into full screen, and its transition machinery is what was just
+    /// announced), or the window covers a whole display. Checked synchronously, before any
+    /// Accessibility round trip: the machinery appears hundreds of milliseconds before the
+    /// full-screen Space does.
+    static func rejectsArrival(fullScreenSpaceInFront: Bool, windowInFullScreenSpace: Bool,
+                               activeInFullScreenSpace: Bool, coversDisplay: Bool) -> Bool {
+        fullScreenSpaceInFront || windowInFullScreenSpace || activeInFullScreenSpace || coversDisplay
+    }
+
+    /// Whether a rejected arrival that was hidden at its announcement (`hideArrival`) may be
+    /// put back where its app opened it: only when it is not itself full-screen machinery.
+    /// A full-screen window refuses to be moved, and moving a transition curtain is fighting
+    /// the transition; either way it stays where its app put it.
+    static func mayRestoreArrival(windowInFullScreenSpace: Bool, coversDisplay: Bool) -> Bool {
+        !windowInFullScreenSpace && !coversDisplay
+    }
+
+    /// What an off-main Accessibility look at a just-announced window (`takeInFront`) says.
+    enum ArrivalAX: Equatable {
+        /// A window of the app's, not in full screen: taking it in may proceed.
+        case allow
+        /// Full screen, the candidate's or the entered window's: rejected for good, no retry.
+        case rejectFullScreen
+        /// The app answered and does not name this window (nor a sheet or dialog hanging from
+        /// one it does name): an internal transition, curtain or overlay window — rejected,
+        /// unless a retry before the arrival deadline finds it named after all (Accessibility
+        /// lags a genuinely new window).
+        case rejectUnnamed
+        /// The app didn't answer (busy, launching, no Accessibility): no evidence either way.
+        /// Never taken for a no on its own (`AXWindow.names`); the caller retries to the
+        /// deadline, then lets the synchronous checks carry it.
+        case unknown
+    }
+
+    /// The Accessibility verdict for a just-announced window, from one look off the main
+    /// thread: whether the app names it among its windows (a sheet or dialog hanging from a
+    /// named window counts: `attachIfChild` takes those), whether it is in full screen, and
+    /// whether the window in use is, by Accessibility or by its Space. Any full-screen word
+    /// rejects outright, whatever the naming.
+    static func arrivalAX(named: Bool?, candidateFullScreen: Bool, activeFullScreen: Bool,
+                          activeInFullScreenSpace: Bool) -> ArrivalAX {
+        if candidateFullScreen || activeFullScreen || activeInFullScreenSpace { return .rejectFullScreen }
+        guard let named else { return .unknown }
+        return named ? .allow : .rejectUnnamed
+    }
+}
+
 /// The Dock add-on's Desktops op (sunlight-55). Whether the Dock's add-on has it is asked again after a
 /// while, since the add-on is reloaded under a running Sunlight.
 final class DockSpaces: Spaces.Mover, @unchecked Sendable {
