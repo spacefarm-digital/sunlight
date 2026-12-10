@@ -154,13 +154,6 @@ struct AXWindow: @unchecked Sendable {
         }
     }
 
-    /// Out of macOS's own full screen, back onto the Desktop it came from. False if the app refused.
-    func exitFullScreen() -> Bool {
-        Watchdog.during("Accessibility: leave full screen (AXWindow.exitFullScreen)") {
-            AXUIElementSetAttributeValue(element, "AXFullScreen" as CFString, kCFBooleanFalse) == .success
-        }
-    }
-
     @discardableResult
     func unminimize() -> Bool {
         Watchdog.during("Accessibility: out of the Dock (AXWindow.unminimize)") {

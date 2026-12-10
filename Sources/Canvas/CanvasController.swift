@@ -203,6 +203,13 @@ final class CanvasController {
     private var canvasOccluded = false
     /// The screen is locked or asleep, or the session is someone else's: no capture at all.
     private var asleep = false
+    /// Whether a full-screen app's Space is in front now, asked of SkyLight directly: while it is,
+    /// this canvas's Desktop is not the front Space. Asked only on the paths below (a window
+    /// announced in front, an entered window gone off the listing), never per listing.
+    private var isInFullScreenSpace: Bool {
+        Spaces.inFullScreenSpace()
+    }
+
     private let dormancy = DormancyMonitor()
     private var lastCaptureSummary = ""
     private var refreshTicks = 0
@@ -6242,7 +6249,10 @@ final class CanvasController {
     }
 
     private func takeInFrontNow(_ id: CGWindowID, until deadline: CFTimeInterval? = nil) {
-        guard takesInFront, proxies[id] == nil, away[id] == nil,
+        // A window announced while a full-screen Space is in front is the app's full-screen
+        // machinery, not a new window to take in: taking it in brought the canvas forward over
+        // the full screen. Left alone, it settles where the app put it.
+        guard !isInFullScreenSpace, takesInFront, proxies[id] == nil, away[id] == nil,
               let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               front == activeProxy?.pid || front == pendingAbsorbPID else { return unhideArrival(id) }
         let deadline = deadline ?? CACurrentMediaTime() + CanvasController.arrivalWatch
@@ -6542,13 +6552,14 @@ final class CanvasController {
     /// any window its app brings forward is), or the person stepped back with ⌃← and the app is still
     /// the front one. Asked a moment later, once the window has landed: Accessibility still says full
     /// screen while macOS animates it back.
-    /// Only for an app with a window coming back from full screen (being pulled back, or away in full
-    /// screen): after ⌃← the app macOS puts in front is otherwise left as it is.
+    /// Only for an app with a window away in full screen: after ⌃← the app macOS puts in front is
+    /// otherwise left as it is. A window still entered when it went full screen (`respectNativeFullScreen`
+    /// left it there) needs none of this: it never stopped being entered, so leaving full screen
+    /// just puts it back where it was, camera and all.
     func leftFullScreenSpace(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
         guard pid != myPID, !NSApp.isActive, pid != activeProxy?.pid,
-              away.values.contains(where: { $0.pid == pid && $0.away == .fullScreen })
-                || pullingBack.contains(where: { (proxies[$0] ?? away[$0])?.pid == pid }) else { return }
+              away.values.contains(where: { $0.pid == pid && $0.away == .fullScreen }) else { return }
         whenOutOfFullScreen(app, tries: 10)
     }
 
@@ -7045,18 +7056,12 @@ final class CanvasController {
         // In macOS's own full screen, on a Space of its own: there's nothing to go to on the canvas, and
         // nothing to wait for (waited on, the canvas asked the app four times a second for a minute). Its
         // proxy, if it has one, is away and keeps its place; leaving full screen brings it back
-        // (`leftFullScreenSpace`).
+        // (`leftFullScreenSpace`). One still entered stays entered, undisturbed (`respectNativeFullScreen`).
         if fullScreen {
             Log.note("Absorb: pid \(ax.pid)'s window is in full screen, on a Space of its own")
             clearPending()
             stepDownForForeignApp()
-            if let id = read.id, agentHolds(id) {
-                if away[id]?.away == .fullScreen { return }
-                if away[id] != nil || proxies[id] !== activeProxy {
-                    // Taken back out for Sunlight's full screen (`pullBackFromFullScreen`); left there, it's away.
-                    pullBackFromFullScreen(ax, id: id)
-                }
-            }
+            if let id = read.id, agentHolds(id) { respectNativeFullScreen(id) }
             return
         }
         guard let id = read.id, let listedReal = frame else {
@@ -7268,7 +7273,11 @@ final class CanvasController {
     /// all the same (`closeForApp`): otherwise its proxy stays on the canvas and in ⌘Tab for good.
     func enteredWindowDestroyed(pid: pid_t) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self, let entered = self.activeProxy, entered.pid == pid, !NSApp.isActive else { return }
+            // In macOS's own full screen nothing is decided either: going in or out, and the
+            // overview over it, can read as a destruction that isn't one.
+            guard let self, let entered = self.activeProxy, entered.pid == pid, !NSApp.isActive,
+                  !NativeFullScreen.staysEntered(fullScreenSpaceInFront: self.isInFullScreenSpace,
+                                                  windowInFullScreenSpace: Spaces.isInFullScreenSpace(entered.windowID)) else { return }
             let id = entered.windowID
             AXQueue.interactive.async { [weak self] in
                 let focused = AXWindow.focusedWindow(pid: pid)
@@ -7496,6 +7505,9 @@ final class CanvasController {
     private func returnOnceOffScreen(_ p: WindowProxy, until deadline: CFTimeInterval) {
         guard activeProxy === p, !NSApp.isActive else { return }   // the user got there first
         if !WindowList.isOnScreen(p.windowID) || CACurrentMediaTime() >= deadline {
+            // Gone full screen instead of into the Dock: left there, not recalled to the canvas.
+            guard !NativeFullScreen.staysEntered(fullScreenSpaceInFront: isInFullScreenSpace,
+                                                  windowInFullScreenSpace: Spaces.isInFullScreenSpace(p.windowID)) else { return }
             showCanvas(fitAll: false)
             return
         }
@@ -7549,6 +7561,12 @@ final class CanvasController {
             return
         }
         guard !WindowList.isOnScreen(p.windowID) else { return }
+        // Off this Space's listing isn't gone while in macOS's own full screen: on its Space the
+        // listing has it (above), in Mission Control's overview it has neither Space — coming
+        // forward then stole the front from the overview and flashed the canvas. Asked of the
+        // window server only here, where the window is already missing from the listing.
+        guard !NativeFullScreen.staysEntered(fullScreenSpaceInFront: isInFullScreenSpace,
+                                              windowInFullScreenSpace: Spaces.isInFullScreenSpace(p.windowID)) else { return }
         let pid = p.pid
         AXQueue.interactive.async { [weak self] in
             let focused = AXWindow.focusedWindow(pid: pid)
@@ -7645,80 +7663,27 @@ final class CanvasController {
         }
     }
 
-    /// Windows being taken out of macOS's full screen (`pullBackFromFullScreen`), and when each was lately,
-    /// so an app that goes straight back in is left there rather than fought.
-    private var pullingBack: Set<CGWindowID> = []
-    private var pulledBack: [CGWindowID: [Date]] = [:]
-
-    /// A window of this canvas went into macOS's own full screen some way the key tap doesn't take (View ›
-    /// Enter Full Screen, the green button's menu, the app itself): it's taken back out, and once it's
-    /// back on the canvas's Desktop and entered, it fills its area there, as ⌃⌘F and the green button do.
-    /// Twice in half a minute and it's left in full screen: the app wants it (a game, a presentation),
-    /// and it stays away on the canvas, its place kept, until it leaves.
-    /// A window already away in full screen (left there, or the person going over to it on purpose:
-    /// ⌘Tab, the minimap, ⌃→) isn't taken out again.
-    func pullBackFromFullScreen(_ ax: AXWindow, id: CGWindowID) {
-        guard !Settings.stripMode, agentHolds(id), away[id]?.away != .fullScreen, !pullingBack.contains(id) else { return }
-        let now = Date()
-        pulledBack = pulledBack.compactMapValues { times in
-            let recent = times.filter { now.timeIntervalSince($0) < 30 }
-            return recent.isEmpty ? nil : recent
-        }
-        let recent = pulledBack[id] ?? []
-        guard recent.count < 2 else {
-            Log.note("Full screen: window \(id) keeps going back into full screen — left there")
-            if let p = proxies[id], p !== activeProxy, !handingOff { putAway(p, .fullScreen) }
-            else if let p = away[id] { p.away = .fullScreen; showAway() }
-            return
-        }
-        pullingBack.insert(id)
-        pulledBack[id] = recent + [now]
-        Log.note("Full screen: window \(id) went into macOS's full screen — taking it out for Sunlight's")
-        AXQueue.interactive.async { [weak self] in
-            let done = ax.exitFullScreen()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    guard done else {
-                        self.pullingBack.remove(id)
-                        return Log.note("Full screen: window \(id)'s app wouldn't leave full screen — left there")
-                    }
-                    self.fillWhenBack(id, tries: 40)
-                }
+    /// A window of this canvas is in macOS's own full screen, some way the key tap doesn't take (a
+    /// video's full-screen button, `F` in a browser, View › Enter Full Screen, a game presenting):
+    /// it's left there, undisturbed. Taking it back out mid-transition fought the app — a black
+    /// screen, or the video torn out of full screen and the canvas jumping across the workspace
+    /// to fill it. The person asked for macOS's full screen, and it's theirs until they leave it,
+    /// which brings the window back to its place here (`leftFullScreenSpace`). Not in use, it's
+    /// away in full screen, its place kept; in use (or on its way in), nothing moves: no canvas
+    /// forward, no camera, no activation, no tile.
+    func respectNativeFullScreen(_ id: CGWindowID) {
+        guard agentHolds(id), let p = proxies[id] ?? away[id] else { return }
+        switch NativeFullScreen.entry(isActiveProxy: activeProxy === p,
+                                        isHandingOff: handingOff || handoffTarget === p) {
+        case .leaveUndisturbed:
+            Log.note("Full screen: \(p.appName) — \(p.title) is in macOS's full screen — left there, undisturbed")
+        case .markAway:
+            if away[id] === p {
+                if p.away != .fullScreen { p.away = .fullScreen; showAway() }
+            } else {
+                putAway(p, .fullScreen)
             }
-        }
-    }
-
-    /// The window back from full screen (macOS animates it home, about a second) and entered — it was, or
-    /// its app's activation enters it (`leftFullScreenSpace`) — then filled. Gives up after `tries` tenths.
-    private func fillWhenBack(_ id: CGWindowID, tries: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if WindowList.onScreen(id) != nil, !Spaces.isInFullScreenSpace(id) {
-                    if self.activeProxy?.windowID == id {
-                        self.pullingBack.remove(id)
-                        return self.fillAndEnter()
-                    }
-                    // Another window of its app is the one in use (whose app's activation enters nothing new):
-                    // the canvas comes forward, and this one fills its area and is entered there.
-                    if let a = self.activeProxy, let p = self.proxies[id] ?? self.away[id], a.pid == p.pid {
-                        self.pullingBack.remove(id)
-                        if self.away[id] === p { self.comeBack(p) }
-                        Log.note("Full screen: \(p.appName) — \(p.title) is back; filling it")
-                        self.pendingPlacement = { [weak self, weak p] in
-                            guard let self, let p, self.view.proxies.contains(where: { $0 === p }) else { return }
-                            self.tileChoice(p, .fullScreen)
-                        }
-                        return self.show()
-                    }
-                }
-                guard tries > 1 else {
-                    self.pullingBack.remove(id)
-                    return Log.note("Full screen: window \(id) didn't come back from full screen in time")
-                }
-                self.fillWhenBack(id, tries: tries - 1)
-            }
+            Log.note("Full screen: \(p.appName) — \(p.title) left in macOS's full screen, its place kept")
         }
     }
 

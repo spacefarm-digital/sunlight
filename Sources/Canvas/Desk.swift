@@ -377,8 +377,10 @@ final class Desk {
 
     func appGone(pid: pid_t) { canvases.forEach { $0.appGone(pid: pid) } }
 
-    /// A full-screen app's Space came to the front (`SpacesWatcher.onEnteredFullScreen`): if it's a window
-    /// of the canvas's that went there, it comes back and takes Sunlight's full screen instead.
+    /// A full-screen app's Space came to the front (`SpacesWatcher.onEnteredFullScreen`): a window of
+    /// the canvas's went there some way the key tap doesn't take (a video's full-screen button,
+    /// View › Enter Full Screen). It's left there, undisturbed, its place kept
+    /// (`CanvasController.respectNativeFullScreen`).
     func enteredFullScreenSpace() {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               pid != ProcessInfo.processInfo.processIdentifier else { return }
@@ -387,7 +389,7 @@ final class Desk {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, let canvas = self.canvases.first(where: { $0.agentHolds(id) }) else { return }
-                    canvas.pullBackFromFullScreen(ax, id: id)
+                    canvas.respectNativeFullScreen(id)
                 }
             }
         }

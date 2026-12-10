@@ -237,6 +237,34 @@ enum Spaces {
     }
 }
 
+/// What Sunlight does with a window that went into macOS's own full screen some way the key tap
+/// doesn't take (a video's full-screen button, `F` in a browser, View › Enter Full Screen, a game):
+/// nothing to the window. It stays in its full-screen Space, undisturbed, and its canvas place is
+/// kept until it leaves — leaving is what brings it back (`CanvasController.leftFullScreenSpace`).
+/// Forcing it back out fought the app mid-transition and blacked out the screen. The key tap's own
+/// full screen (the green button, ⌃⌘F) never comes through here: those are Sunlight's, taken on
+/// the canvas (`fillAndEnter`).
+enum NativeFullScreen {
+    enum Entry: Equatable {
+        /// In use, or on its way in: leave it — and the camera and activation — exactly as it is.
+        case leaveUndisturbed
+        /// Not in use: off the canvas, its place kept, until it leaves full screen.
+        case markAway
+    }
+
+    static func entry(isActiveProxy: Bool, isHandingOff: Bool) -> Entry {
+        isActiveProxy || isHandingOff ? .leaveUndisturbed : .markAway
+    }
+
+    /// Whether an entered window that isn't on the current Space's listing is in macOS's own full
+    /// screen rather than gone: a full-screen Space in front, or the window on one (in Mission
+    /// Control's overview neither is the front Space, so the window itself must be asked). While
+    /// true, nothing may conclude the window hid or closed, or bring the canvas forward.
+    static func staysEntered(fullScreenSpaceInFront: Bool, windowInFullScreenSpace: Bool) -> Bool {
+        fullScreenSpaceInFront || windowInFullScreenSpace
+    }
+}
+
 /// The Dock add-on's Desktops op (sunlight-55). Whether the Dock's add-on has it is asked again after a
 /// while, since the add-on is reloaded under a running Sunlight.
 final class DockSpaces: Spaces.Mover, @unchecked Sendable {
