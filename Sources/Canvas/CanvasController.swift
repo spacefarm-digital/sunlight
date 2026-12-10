@@ -98,6 +98,14 @@ final class CanvasController {
     /// window comes back where it was. Also windows just gone from the screen whose reason is being asked
     /// of Accessibility (`away` nil): minimized, or on another Space, which takes them off the canvas.
     private var away: [CGWindowID: WindowProxy] = [:]
+    /// Windows the stock level opcode lifted above the canvas (`liftToFront`, sunlight-27) from the
+    /// normal level, and the level they came from: put back there when the canvas returns to the front
+    /// (`lowerLifted`), as the lease, a pin and a handoff already put their own windows back. Only a lift
+    /// from level 0 is recorded: a window already at a canvas level was lifted by one of those owners,
+    /// which put it back themselves, and recording it here would fight them (and, at the front level,
+    /// strand it there for good). Pruned as a window is registered and as its app terminates; entering a
+    /// window does not prune, as its lift is lowered on the return (`returnedToCanvas`).
+    private var liftedToFront: [CGWindowID: (pid: pid_t, level: Int)] = [:]
     /// Windows seen going into the Dock (takeover's watcher, the – on a proxy), and when: put away
     /// without asking once the listing finds them gone. An entry the listing never claims (the app
     /// refused after all) lapses after `minimizingLapse`.
@@ -547,7 +555,10 @@ final class CanvasController {
         workspace.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             let pid = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
             MainActor.assumeIsolated {
-                if let pid { self?.bundleIDs[pid] = nil }
+                if let pid, let self {
+                    self.bundleIDs[pid] = nil
+                    self.liftedToFront = self.liftedToFront.filter { $0.value.pid != pid }
+                }
                 self?.scheduleDiff(after: 0.3)
             }
         }
@@ -681,6 +692,7 @@ final class CanvasController {
         suspendRealWindows()
         lowerOwnWindows()   // whatever the lease's end did or didn't manage
         lowerOnShow()       // the entered window and the ones kept with it, left above everything otherwise
+        lowerLifted()       // windows lifted by the stock opcode for an app left in front (after `lowerOnShow`: already lowered ones are skipped)
         renderer = .capture
         rendererSettled()
         liveTimer?.invalidate(); liveTimer = nil
@@ -2104,6 +2116,7 @@ final class CanvasController {
             if activeProxy != nil { leaveEntered(reconcile: true) }
             dormancyChanged(true)
             updateMinimap(animated: false)
+            lowerLifted()   // the canvas is going away: nothing it lifted stays above everything else
             window.orderOut(nil)
             // The next app forward takes the focus; the canvas is out, so unhiding (`applicationDidHide`
             // under takeover) shows nothing.
@@ -2130,6 +2143,7 @@ final class CanvasController {
         resetPipShapes()   // before the lease ends: a tile left on show keeps the window's own corners
         suspendRealWindows()
         lowerOnShow()
+        lowerLifted()   // windows lifted for an app left in front, back at the normal level as Sunlight quits (after `lowerOnShow`, as in `fallBackFromRealWindows`)
     }
 
     // MARK: Keeping the canvas in agreement with the real desktop
@@ -2772,6 +2786,7 @@ final class CanvasController {
     }
 
     private func register(_ p: WindowProxy) -> WindowProxy {
+        liftedToFront[p.windowID] = nil   // the canvas owns this window now: the lease and `lowerOnShow` put it back, not a stock lift's record
         p.onCaptureEnded = { [weak self] in self?.scheduleCapturePass(after: 0.05) }
         p.onGeometryChanged = { [weak self] in self?.scheduleCapturePass() }
         p.usesRealWindow = renderer == .realWindows && p.kind == .window
@@ -5718,6 +5733,7 @@ final class CanvasController {
     }
 
     private func returnedToCanvas() {
+        lowerLifted()   // first, before the entered window is handed back and any listing: windows lifted for an app left in front go back to the normal level as the canvas comes in front
         Log.note("Sunlight: active (was in \(activeProxy.map { "\($0.appName) — \($0.title)" } ?? "nothing"))")
         SwitchLog.mark(.canvas)
         let wasIn = activeProxy
@@ -6285,6 +6301,58 @@ final class CanvasController {
         }
     }
 
+    /// Whether a stock-opcode lift may go out from `currentLayer`: only from the normal level. A window
+    /// already at the canvas's level, the front level or a pin's is leased, pinned or being handed off,
+    /// and its level is that owner's to send and to put back.
+    nonisolated static func shouldLiftToFront(fromLayer currentLayer: Int) -> Bool {
+        currentLayer == 0
+    }
+
+    /// Whether a lift that went out is recorded in `liftedToFront`: the send succeeded, from level 0.
+    nonisolated static func shouldRecordLift(fromLayer currentLayer: Int, sent: Bool) -> Bool {
+        shouldLiftToFront(fromLayer: currentLayer) && sent
+    }
+
+    /// Whether a recorded lift is lowered (`lowerLifted`): the window is still its app's, and still at
+    /// the front level the lift put it at. Another app's window reusing the id, or a window another
+    /// owner already put back (level 0, or a lease's or pin's level), is left alone.
+    nonisolated static func shouldLowerLifted(recordedPID: pid_t, listedPID: pid_t?, listedLayer: Int?) -> Bool {
+        listedPID == recordedPID && listedLayer == Int(LiveWindowsWire.frontLevel)
+    }
+
+    /// One funnel for every stock-opcode lift above the canvas (sunlight-27): sends the level only from
+    /// the normal level, and records it only then it went, so `lowerLifted` puts exactly these windows
+    /// back. A window at another level is neither sent nor recorded, so a lift here never overwrites
+    /// the tracking of a window a lease, pin or handoff already owns.
+    @discardableResult
+    private func liftToFront(_ id: CGWindowID, from currentLayer: Int, pid: pid_t) -> Bool {
+        guard CanvasController.shouldLiftToFront(fromLayer: currentLayer) else { return false }
+        guard LiveWindowsConnection.command(LiveWindowsWire.level(id, LiveWindowsWire.frontLevel)) else { return false }
+        if CanvasController.shouldRecordLift(fromLayer: currentLayer, sent: true) {
+            liftedToFront[id] = (pid, currentLayer)
+        }
+        return true
+    }
+
+    /// Windows `liftToFront` lifted put back at the level they came from. `pid` nil: all of them.
+    /// The records are taken out first, so a window is never sent twice (by `lowerOnShow` just before,
+    /// say), and one listing, paired here by id, says where each stands: only a window still its app's
+    /// and still at the front level is sent back (`shouldLowerLifted`).
+    private func lowerLifted(of pid: pid_t? = nil) {
+        guard !liftedToFront.isEmpty else { return }
+        let mine = liftedToFront.filter { pid == nil || $0.value.pid == pid }
+        guard !mine.isEmpty else { return }
+        for id in mine.keys { liftedToFront[id] = nil }
+        let listed = Dictionary(WindowList.onScreen().map { ($0.id, $0) }, uniquingKeysWith: { front, _ in front })
+        for (id, rec) in mine {
+            guard let w = listed[id],
+                  CanvasController.shouldLowerLifted(recordedPID: rec.pid, listedPID: w.pid, listedLayer: w.layer) else { continue }
+            if LiveWindowsConnection.command(LiveWindowsWire.level(id, Int32(rec.level))) {
+                Log.note("Canvas: window \(id) put back to level \(rec.level)")
+            }
+        }
+    }
+
     /// A window of the app in front, born under the canvas (sunlight-27), lifted above it at once by the
     /// add-on, where the app put it. Nothing for an older add-on, which leaves the canvas under the apps.
     private func liftIfFront(_ id: CGWindowID) {
@@ -6292,15 +6360,18 @@ final class CanvasController {
         // on its way) stays hidden until the canvas has placed it, else it popped up full-size.
         guard renderer == .realWindows, additionNumber >= 27, !NSApp.isActive,
               let w = WindowList.onScreen(id), w.layer == 0, let entered = activeProxy, w.pid == entered.pid else { return }
-        LiveWindowsConnection.command(LiveWindowsWire.level(id, LiveWindowsWire.frontLevel))
+        liftToFront(id, from: w.layer, pid: w.pid)
     }
 
     /// The window entered where it is (`adopt`) and the sheets and prompts on it, lifted above the canvas at
     /// once (sunlight-27); its app's other windows stay under the canvas, where they were, as after a handoff.
+    /// Only one read at the normal level is lifted: one already at a canvas level (a lease's, a pin's, the
+    /// front level's from an earlier lift) is its owner's, and its tracking is left as it stands.
     private func liftWindow(_ p: WindowProxy) {
         guard renderer == .realWindows, additionNumber >= 27 else { return }
         for q in [p] + p.attachedChildren where q.away == nil {
-            LiveWindowsConnection.command(LiveWindowsWire.level(q.windowID, LiveWindowsWire.frontLevel))
+            guard let layer = WindowList.onScreen(q.windowID)?.layer else { continue }
+            liftToFront(q.windowID, from: layer, pid: q.pid)
         }
     }
 
@@ -6309,7 +6380,7 @@ final class CanvasController {
     private func liftWindows(of pid: pid_t) {
         guard renderer == .realWindows, additionNumber >= 27, pid != myPID else { return }
         for w in WindowList.onScreen() where w.pid == pid && w.layer == 0 {
-            LiveWindowsConnection.command(LiveWindowsWire.level(w.id, LiveWindowsWire.frontLevel))
+            liftToFront(w.id, from: w.layer, pid: w.pid)
         }
     }
 
@@ -6854,15 +6925,37 @@ final class CanvasController {
     /// overlay, an invisible or tiny window), nor when an earlier launch of it never showed one: holding
     /// it there would only take it back from the user every time, as no window ever arrives to end it.
     private func mayHoldBehindCanvas(pid: pid_t, focused: CGWindowID?) -> Bool {
-        if windowlessApps.contains(pid) {
-            guard proxies.values.contains(where: { $0.pid == pid && $0.kind == .window }) else { return false }
+        let knownWindowless = windowlessApps.contains(pid)
+        let hasCanvasWindow = proxies.values.contains(where: { $0.pid == pid && $0.kind == .window })
+        if knownWindowless, hasCanvasWindow {
             windowlessApps.remove(pid)   // it has a canvas window after all: an app like any other
         }
-        guard let id = focused, let w = WindowList.onScreen().first(where: { $0.id == id }) else { return true }
-        if isCanvasMaterial(w) || isWidget(w) { return true }
-        Log.note("Launch: pid \(pid)'s window \(id) isn't one for the canvas — leaving it in front")
-        liftWindows(of: pid)
-        return false
+        let w = focused.flatMap { id in WindowList.onScreen().first(where: { $0.id == id }) }
+        let material = w.map { isCanvasMaterial($0) || isWidget($0) } ?? false
+        let hold = CanvasController.mayHoldBehindCanvasDecision(knownWindowless: knownWindowless,
+                                                                 hasCanvasWindow: hasCanvasWindow,
+                                                                 focusedAlpha: w?.alpha,
+                                                                 focusedIsMaterial: material)
+        // Rejected for the focused window itself (on screen, visible, and none for the canvas): leave
+        // it in front, lifted. The known-windowless rejection keeps the old behaviour: simply not held.
+        if !hold, !(knownWindowless && !hasCanvasWindow), let id = focused, let w, w.alpha > 0, !material {
+            Log.note("Launch: pid \(pid)'s window \(id) isn't one for the canvas — leaving it in front")
+            liftWindows(of: pid)
+        }
+        return hold
+    }
+
+    /// The hold decision above, on the facts it reads: a known-windowless app with no canvas window is
+    /// never held; a focused window not on screen (yet) is held, as is one still at alpha 0 — Chrome and
+    /// Helium open a window invisible for a few frames, and as visible it could never be canvas material
+    /// (`isCanvasMaterial` asks for alpha > 0), so rejecting it there lifted the app in front for good.
+    /// Of a visible focused window, one for the canvas (`focusedIsMaterial`) is held, another is not.
+    nonisolated static func mayHoldBehindCanvasDecision(knownWindowless: Bool, hasCanvasWindow: Bool,
+                                                        focusedAlpha: Double?, focusedIsMaterial: Bool) -> Bool {
+        if knownWindowless, !hasCanvasWindow { return false }
+        guard let focusedAlpha else { return true }
+        if focusedAlpha == 0 { return true }
+        return focusedIsMaterial
     }
 
     /// Whether the window Accessibility names as focused is one the canvas can go to: one it knows (on
@@ -7360,6 +7453,7 @@ final class CanvasController {
     /// window of it closed within the last `frontSweepInterval` would otherwise never be, the sweep
     /// only ever looking at the app in front.
     func appDeactivated(_ pid: pid_t, attempt: Int = 0) {
+        lowerLifted(of: pid)   // now, not after the sweep's beat: the app is leaving the front, so what was lifted for it goes back at once
         guard pid != myPID, attempt < 4 else { return }
         // Its last word on the way out (a window closing as it went) is in by a beat later. A look at
         // another app still under way: this one waits its turn rather than being dropped.
