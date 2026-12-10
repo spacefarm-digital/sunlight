@@ -75,6 +75,8 @@ enum Settings {
     private static let seeAllGestureKey = "CanvasSeeAllGesture"
     private static let zoomInertiaKey = "CanvasZoomInertia"
     private static let snapToWindowsKey = "CanvasSnapToWindows"
+    private static let singleClickBehaviorKey = "singleClickBehavior"
+    private static let windowSnapStrengthKey = "windowSnapStrength"
     private static let rememberCanvasKey = "CanvasRemember"
     private static let otherWindowsKey = "CanvasOtherWindowsOnRestore"
     private static let switcherEdgeKey = "SwitcherEdge"
@@ -299,6 +301,33 @@ enum Settings {
     static var snapToWindows: Bool {
         get { defaults.object(forKey: snapToWindowsKey) as? Bool ?? true }
         set { defaults.set(newValue, forKey: snapToWindowsKey) }
+    }
+
+    /// What a single click on a window does: bring it to the middle, or enter it around the
+    /// clicked spot. A double-click does the other (`CanvasView.performWindowClick`).
+    enum SingleClickBehavior: String, CaseIterable {
+        case centerWindow, enterAtClickPosition
+
+        var title: String { self == .centerWindow ? "Center window" : "Enter at click position" }
+    }
+
+    static var singleClickBehavior: SingleClickBehavior {
+        get { defaults.string(forKey: singleClickBehaviorKey).flatMap(SingleClickBehavior.init(rawValue:)) ?? .centerWindow }
+        set { defaults.set(newValue.rawValue, forKey: singleClickBehaviorKey) }
+    }
+
+    /// How readily a camera at rest snaps onto a nearby window (`WindowSnap`): Normal keeps to
+    /// screen-sized windows within a short reach; Strong also accepts smaller windows from
+    /// further out.
+    enum WindowSnapStrength: String, CaseIterable {
+        case strong, normal
+
+        var title: String { self == .strong ? "Strong" : "Normal" }
+    }
+
+    static var windowSnapStrength: WindowSnapStrength {
+        get { defaults.string(forKey: windowSnapStrengthKey).flatMap(WindowSnapStrength.init(rawValue:)) ?? .strong }
+        set { defaults.set(newValue.rawValue, forKey: windowSnapStrengthKey) }
     }
 
     /// The canvas is written down as it changes and put back at the next launch (see `LayoutStore`).
@@ -1384,6 +1413,13 @@ private struct CanvasPane: View {
                 SectionHeader(title: "⌘ Tab",
                               detail: "The app strip shown while you hold ⌘.")
             }
+            Section {
+                Picker("Single-click window", selection: model.bind({ Settings.singleClickBehavior }, { Settings.singleClickBehavior = $0 })) {
+                    ForEach(Settings.SingleClickBehavior.allCases, id: \.self) { Text($0.title) }
+                }
+            } header: {
+                SectionHeader(title: "Navigation")
+            }
         }
         .formStyle(.grouped)
         .toggleStyle(.switch)
@@ -1557,9 +1593,13 @@ private struct MotionPane: View {
                              subtitle: "Zooms ease out after you let go.")
                 }
                 Toggle(isOn: model.bind({ Settings.snapToWindows }, { Settings.snapToWindows = $0 })) {
-                    RowLabel(title: "Snap to full-screen windows",
+                    RowLabel(title: "Snap to windows",
                              subtitle: "Stop near one and you’re in it.")
                 }
+                Picker("Window snap strength", selection: model.bind({ Settings.windowSnapStrength }, { Settings.windowSnapStrength = $0 })) {
+                    ForEach(Settings.WindowSnapStrength.allCases, id: \.self) { Text($0.title) }
+                }
+                .disabled(!Settings.snapToWindows)
             } header: {
                 SectionHeader(title: "The camera",
                               detail: "Reduce Motion turns inertia off.")
