@@ -2247,6 +2247,8 @@ final class CanvasController {
         }
         // Born under the canvas (sunlight-27) while the canvas is away and not the canvas's to take: a
         // window of the app in front shows at once, lifted above the canvas where the app put it.
+        // `liftIfFront` refuses full-screen machinery (a transition curtain covers a display),
+        // so an announcement `takeInFront` rejected above is never lifted here either.
         if id != 0, !NSApp.isActive, renderer == .realWindows, additionNumber >= 27 { liftIfFront(id) }
         guard renderer == .realWindows, isUp, activeProxy == nil, !asleep else { return }
         listNow()
@@ -6240,6 +6242,41 @@ final class CanvasController {
     /// Whether a window announced with another app in front is the canvas's to take in (`takeInFront`).
     private var takesInFront: Bool { Settings.magnetism && !Settings.stripMode && renderer == .realWindows }
 
+    /// Whether `bounds` covers a whole display of the desk's (any canvas's), as a full-screen or
+    /// full-screen-transition window does (`NativeFullScreen.coversDisplay`).
+    private func coversDisplay(_ bounds: CGRect) -> Bool {
+        deskCanvases.contains { NativeFullScreen.coversDisplay(bounds: bounds, display: $0.display.frame) }
+    }
+
+    /// Whether a just-announced window is a full-screen app's machinery rather than a new window
+    /// to take in, asked synchronously: a full-screen Space in front, the window on one, the
+    /// window in use on one, or the window covering a whole display. Chromium creates its
+    /// full-screen transition (curtain) window hundreds of milliseconds before the full-screen
+    /// Space arrives, while the flags above still read false — the covering check is what
+    /// catches it then. An ordinary window stays below the menu bar and never covers.
+    private func arrivalRejectedForFullScreen(_ id: CGWindowID, bounds: CGRect) -> Bool {
+        if coversDisplay(bounds) { return true }
+        return NativeFullScreen.rejectsArrival(
+            fullScreenSpaceInFront: isInFullScreenSpace,
+            windowInFullScreenSpace: Spaces.isInFullScreenSpace(id),
+            activeInFullScreenSpace: activeProxy.map { Spaces.isInFullScreenSpace($0.windowID) } ?? false,
+            coversDisplay: false)
+    }
+
+    /// Whether a rejected arrival that was hidden at its announcement may be put back where its
+    /// app opened it (`unhideArrival`): only when it is not itself full-screen machinery — a
+    /// full-screen window's place is its Space's, and a transition curtain stays where the app
+    /// put it. The bounds are the ones it was hidden with, as opened.
+    private func mayRestoreArrival(_ id: CGWindowID, bounds: CGRect) -> Bool {
+        if coversDisplay(bounds) { return false }
+        return NativeFullScreen.mayRestoreArrival(windowInFullScreenSpace: Spaces.isInFullScreenSpace(id),
+                                                  coversDisplay: false)
+    }
+
+    /// Windows whose off-main Accessibility check for taking in (`verifyArrivalAX`) is in flight:
+    /// one look at a time per window, however often the listing path comes asking meanwhile.
+    private var takingInFront: Set<CGWindowID> = []
+
     /// The window server announced a window while one is entered (or while an app opened from inside one
     /// shows its first): a new window of the app in front is taken in at once, not when Accessibility
     /// gets round to saying it's focused, which took up to most of a second while it sat on top. It may
@@ -6248,7 +6285,8 @@ final class CanvasController {
         Watchdog.during("taking in a new window of the app in front (takeInFront)") { takeInFrontNow(id, until: deadline) }
     }
 
-    private func takeInFrontNow(_ id: CGWindowID, until deadline: CFTimeInterval? = nil) {
+    private func takeInFrontNow(_ id: CGWindowID, until deadline: CFTimeInterval? = nil,
+                                checkedAX: Bool = false, namedAX: AXWindow? = nil) {
         // A window announced while a full-screen Space is in front is the app's full-screen
         // machinery, not a new window to take in: taking it in brought the canvas forward over
         // the full screen. Left alone, it settles where the app put it.
@@ -6267,16 +6305,37 @@ final class CanvasController {
             return
         }
         // As the app opened it, if it was hidden at the announcement (`hideArrival`): where it is now is off the screen.
-        let hidden = hiddenArrivals.removeValue(forKey: id)
-        let real = hidden ?? listed.bounds
+        let peeked = hiddenArrivals[id]
+        let real = peeked ?? listed.bounds
         let w = WindowInfo(id: listed.id, pid: listed.pid, layer: listed.layer, bounds: real, title: listed.title, alpha: listed.alpha)
+        // The fast synchronous full-screen rejection, before anything is proxied, parked or shown:
+        // Chromium's full-screen transition window is announced while no full-screen Space is in
+        // front yet and the window in use is only on its way in, so the Space checks alone missed
+        // it and the canvas flew over to a black curtain. A window covering a whole display, a
+        // window on a full-screen Space, or one announced while a full-screen Space (or the
+        // entered window's) is in front is left where its app put it.
+        guard !arrivalRejectedForFullScreen(id, bounds: w.bounds) else {
+            Log.note("New window: \(id) not taken in — full-screen machinery, left where its app put it")
+            return unhideArrival(id)
+        }
+        // Before a proxy, a parking or `placeInFront`'s `show()` could hand the canvas over to
+        // it, Accessibility is asked off the main thread whether the app names this window at
+        // all (and whether either window is in full screen): an internal transition, curtain or
+        // overlay window is never named. Its answer comes back through here with `checkedAX`
+        // set, the synchronous rejection above re-asked first.
+        if !checkedAX, AXIsProcessTrusted() {
+            guard !takingInFront.contains(id) else { return }
+            return verifyArrivalAX(id, front: front, until: deadline)
+        }
+        let hidden = hiddenArrivals.removeValue(forKey: id)
         guard w.pid == front, isCanvasMaterial(w), (desk?.canvas(forWindow: w.id, frame: w.bounds) ?? self) === self else {
-            if hidden != nil { moveWindowNow(id, to: real.origin) }
+            if hidden != nil, mayRestoreArrival(id, bounds: w.bounds) { moveWindowNow(id, to: real.origin) }
             liftIfFront(id)
             return
         }
         let near = activeProxy ?? lastInView
         let p = register(WindowProxy(info: w, camera: globalCamera, scale: scale))
+        if p.ax == nil { p.ax = namedAX }
         proxies[id] = p
         view.add(p)
         // A sheet or prompt over one of the app's windows stays on it; nothing else moves.
@@ -6295,13 +6354,73 @@ final class CanvasController {
         }
     }
 
+    /// Asks Accessibility, off the main thread, whether the app in front names the just-announced
+    /// window `id` (`verifyArrivalAX`'s verdict reaches `takeInFrontNow` through here): a window
+    /// the app's `AXWindows` name, or a sheet or dialog hanging from one they do (`attachIfChild`
+    /// takes those), and neither it nor the window in use in full screen, may be taken in; a
+    /// window the app does not name at all is its full-screen transition, curtain or overlay
+    /// machinery and is rejected, unproxied, unparked and never handed off to. Accessibility
+    /// lags a genuinely new window, so an unnamed (or unanswered) verdict is looked at again
+    /// until the arrival deadline, and only an "unanswered" one — never evidence of a no — is
+    /// let through to the synchronous checks at the deadline.
+    private func verifyArrivalAX(_ id: CGWindowID, front: pid_t, until deadline: CFTimeInterval) {
+        takingInFront.insert(id)
+        let activeID = activeProxy?.windowID, activePID = activeProxy?.pid, activeAX = activeProxy?.ax
+        AXQueue.interactive.async { [weak self] in
+            let byID = AXWindow.windowsByID(pid: front)
+            let candidate = byID?[id]
+            let named = byID.map { candidate != nil || AXWindow.isSheetOrDialogChild(windowID: id, pid: front, in: $0) }
+            var activeFullScreen = activeAX?.isFullScreen ?? false
+            if !activeFullScreen, let activeID, let activePID {
+                if activePID == front {
+                    activeFullScreen = byID?[activeID]?.isFullScreen ?? false
+                } else if activeAX == nil, let activeByID = AXWindow.windowsByID(pid: activePID) {
+                    activeFullScreen = activeByID[activeID]?.isFullScreen ?? false
+                }
+            }
+            let verdict = NativeFullScreen.arrivalAX(
+                named: named, candidateFullScreen: candidate?.isFullScreen ?? false,
+                activeFullScreen: activeFullScreen,
+                activeInFullScreenSpace: activeID.map { Spaces.isInFullScreenSpace($0) } ?? false)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.takingInFront.remove(id)
+                    switch verdict {
+                    case .allow:
+                        self.takeInFrontNow(id, until: deadline, checkedAX: true, namedAX: candidate)
+                    case .rejectFullScreen:
+                        Log.note("New window: \(id) not taken in — in full screen (Accessibility)")
+                        self.unhideArrival(id)
+                    case .rejectUnnamed, .unknown:
+                        if CACurrentMediaTime() < deadline {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                                MainActor.assumeIsolated { self?.takeInFront(id, until: deadline) }
+                            }
+                        } else if verdict == .rejectUnnamed {
+                            Log.note("New window: \(id) not taken in — its app does not name it (Accessibility)")
+                            self.unhideArrival(id)
+                        } else {
+                            self.takeInFrontNow(id, until: deadline, checkedAX: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A window of the app in front, born under the canvas (sunlight-27), lifted above it at once by the
     /// add-on, where the app put it. Nothing for an older add-on, which leaves the canvas under the apps.
+    /// Never a full-screen window or its transition machinery: lifting a curtain window to the
+    /// front level fought the transition and blacked out the screen, so every caller — an
+    /// announcement, a rejected take-in, an unpark — is refused here when the synchronous
+    /// full-screen checks say machinery (`arrivalRejectedForFullScreen`).
     private func liftIfFront(_ id: CGWindowID) {
         // Only the entered app's: another app's first window (a launch by name, with the absorb still
         // on its way) stays hidden until the canvas has placed it, else it popped up full-size.
         guard renderer == .realWindows, additionNumber >= 27, !NSApp.isActive,
-              let w = WindowList.onScreen(id), w.layer == 0, let entered = activeProxy, w.pid == entered.pid else { return }
+              let w = WindowList.onScreen(id), w.layer == 0, let entered = activeProxy, w.pid == entered.pid,
+              !arrivalRejectedForFullScreen(id, bounds: w.bounds) else { return }
         LiveWindowsConnection.command(LiveWindowsWire.level(id, LiveWindowsWire.frontLevel))
     }
 
@@ -6318,7 +6437,9 @@ final class CanvasController {
     /// app left in front with nothing for the canvas shows all of its windows.
     private func liftWindows(of pid: pid_t) {
         guard renderer == .realWindows, additionNumber >= 27, pid != myPID else { return }
-        for w in WindowList.onScreen() where w.pid == pid && w.layer == 0 {
+        // As in `liftIfFront`: a window covering a whole display is a full-screen window or
+        // its transition machinery, never lifted to the front level.
+        for w in WindowList.onScreen() where w.pid == pid && w.layer == 0 && !coversDisplay(w.bounds) {
             LiveWindowsConnection.command(LiveWindowsWire.level(w.id, LiveWindowsWire.frontLevel))
         }
     }
@@ -6390,13 +6511,25 @@ final class CanvasController {
     private func hideArrival(_ id: CGWindowID) {
         guard renderer == .realWindows, hiddenArrivals[id] == nil, proxies[id] == nil, away[id] == nil,
               let w = WindowList.onScreen(id), isCanvasMaterial(w),
-              let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, w.pid == front,
-              moveWindowNow(id, to: CGPoint(x: w.bounds.minX, y: display.frame.maxY + 4000)) else { return }
+              let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, w.pid == front else { return }
+        // Never a full-screen window or its transition machinery: Chromium announces its
+        // full-screen curtain window before any full-screen Space is in front, and moving it
+        // off screen (then taking it in, parking it and handing off to a black window) is the
+        // black screen this guard exists for. A window covering a whole display, one on a
+        // full-screen Space, the window in use on one, or any arrival while one is in front
+        // stays exactly where its app put it.
+        guard !arrivalRejectedForFullScreen(id, bounds: w.bounds) else { return }
+        guard moveWindowNow(id, to: CGPoint(x: w.bounds.minX, y: display.frame.maxY + 4000)) else { return }
         hiddenArrivals[id] = w.bounds
     }
 
+    /// A hidden arrival put back where its app opened it, and on show where the app in front is
+    /// its own — unless it has become full-screen machinery since it was hidden, in which case
+    /// the record is dropped and it is left where its app (and the transition) put it: never
+    /// moved back as a full-screen window, never lifted to the front level.
     private func unhideArrival(_ id: CGWindowID) {
         guard let b = hiddenArrivals.removeValue(forKey: id) else { return }
+        guard mayRestoreArrival(id, bounds: b) else { return }
         moveWindowNow(id, to: b.origin)
         liftIfFront(id)
     }

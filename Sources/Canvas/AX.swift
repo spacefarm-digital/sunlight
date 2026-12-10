@@ -92,6 +92,24 @@ struct AXWindow: @unchecked Sendable {
         }
     }
 
+    /// Whether `windowID` is a sheet or dialog hanging from one of `windows` (as `windowsByID` lists
+    /// them): a sheet is a child of its window, not a window of the app, so the app's windows alone
+    /// never name it, though the window server lists it and the canvas takes it in (`attachIfChild`).
+    /// Asked off the main thread: each child read is a round trip to the app.
+    static func isSheetOrDialogChild(windowID: CGWindowID, pid: pid_t, in windows: [CGWindowID: AXWindow]) -> Bool {
+        Watchdog.during("Accessibility: a sheet or dialog child (AXWindow.isSheetOrDialogChild)") {
+            for window in windows.values {
+                for child in window.element.children {
+                    let role = child.string(kAXRoleAttribute)
+                    let subrole = child.string(kAXSubroleAttribute)
+                    guard role == kAXSheetRole || subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole else { continue }
+                    if AXWindow(element: child, pid: pid).windowID == windowID { return true }
+                }
+            }
+            return false
+        }
+    }
+
     /// Whether the app has destroyed this handle's window, as far as Accessibility goes: only an answer
     /// of "invalid element" says so. A slow or silent app, or one that answers anything at all, says no.
     var isDestroyed: Bool {
