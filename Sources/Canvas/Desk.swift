@@ -25,6 +25,13 @@ final class Desk {
     var unclaimed: [Layout.Entry] = []
     private(set) var rememberedUntil = Date.distantPast
 
+    /// A remembered window just came back, possibly long after launch (a slow login-time relaunch):
+    /// the windows still to come get a fresh `rememberedWindow` to arrive in, so they are not
+    /// expired mid-startup (`CanvasController.claimRemembered`).
+    func rearmRemembered() {
+        rememberedUntil = Date().addingTimeInterval(CanvasController.rememberedWindow)
+    }
+
     /// Which display's canvas each window is on, by display UUID. A window is on the canvas of the
     /// display it was first seen on and stays there while the canvas moves it about; it changes canvas
     /// only when it's moved to another display for real (`CanvasController.leaveEntered`).
