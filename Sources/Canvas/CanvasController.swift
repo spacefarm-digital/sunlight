@@ -355,6 +355,7 @@ final class CanvasController {
         window.title = "Sunlight"
 
         view.onHandoff = { [weak self] proxy in self?.handoff(to: proxy) }
+        view.onCenteredClick = { [weak self] proxy, double in self?.handoff(to: proxy, click: !double) }
         view.onDesktopDismissed = { [weak self] in self?.endShowDesktop(flyBack: false) }
         view.desktopFloor = desktopFloor
         view.onFloorClick = { [weak self] icon, modifiers, released in self?.floorClick(icon, modifiers: modifiers, released: released) }
@@ -365,7 +366,7 @@ final class CanvasController {
         view.onSpring = { [weak self] proxy, point in self?.springInto(proxy, around: point) }
         view.onFileDragEnded = { [weak self] in self?.fileDragEnded() }
         view.onEnter = { [weak self] proxy, point in self?.handoff(to: proxy, placement: .inPlace(around: point)) }
-        view.onClickEnter = { [weak self] proxy, point, offset in self?.clickEnter(proxy, at: point, offset: offset) }
+        view.onClickEnter = { [weak self] proxy, point, offset, double in self?.clickEnter(proxy, at: point, offset: offset, double: double) }
         view.onUse = { [weak self] proxy, point, press in self?.use(proxy, around: point, press: press) }
         view.onPassThrough = { [weak self] proxy in self?.passThrough(to: proxy) }
         view.onFocus = { [weak self] proxy in self?.focusInPlace(proxy) }
@@ -4763,7 +4764,7 @@ final class CanvasController {
     typealias Placement = Handoff.Placement
 
     /// A click's way in lasts at least this long, so a second click (a double-click) still lands on the
-    /// canvas, which re-aims it to the middle, and never on the real window as a click of its own.
+    /// canvas, which can still redirect it, and never on the real window as a click of its own.
     private static var clickEntryDuration: CFTimeInterval {
         min(max(NSEvent.doubleClickInterval, CanvasView.cameraDuration), 0.6)
     }
@@ -4771,8 +4772,10 @@ final class CanvasController {
     /// `spatial`: travel there across the canvas (the switcher's pan-and-zoom flight) rather than the
     /// straight zoom-in a click or ⏎ gets. `gliding`: the window is drawn there now (where it opened, at
     /// 1:1 in front of everything) and glides to its place on the canvas as the camera goes to it, so
-    /// it never leaves the screen on the way (live windows; see `slide(into:)`).
-    func handoff(to p: WindowProxy, placement: Placement = .centered, spatial: Bool = false, gliding from: CGPoint? = nil) {
+    /// it never leaves the screen on the way (live windows; see `slide(into:)`). `click`: the way in
+    /// is a click's first move, held for at least a double-click interval so a second click can
+    /// still redirect it, whichever placement it has.
+    func handoff(to p: WindowProxy, placement: Placement = .centered, spatial: Bool = false, gliding from: CGPoint? = nil, click: Bool = false) {
         guard !handingOff, p.kind == .window else { return letGo(p) }
         // A sheet or prompt is entered through its parent, which it rides on; the clicked spot stays put.
         if let parent = parentOf(p) {
@@ -4780,7 +4783,7 @@ final class CanvasController {
             if case .clicked(let at, let offset) = placement {
                 placement = .clicked(at: at, offset: CGPoint(x: offset.x + p.attachmentOffset.x, y: offset.y + p.attachmentOffset.y))
             }
-            return handoff(to: parent, placement: placement, spatial: spatial)
+            return handoff(to: parent, placement: placement, spatial: spatial, click: click)
         }
         // A window in Picture in Picture returns to 1:1 where its tile is; the camera stays (`returnFromPip`).
         if p.pip != nil { return returnFromPip(p) }
@@ -4836,7 +4839,7 @@ final class CanvasController {
             let destination = nativeOrigin(of: p, at: target)
             // At 1:1, in place, there's nowhere to fly: a few frames and it's in use.
             var duration = view.camera.isClose(to: target) ? CanvasController.stayingDuration : CanvasView.cameraDuration
-            if clicked { duration = max(duration, CanvasController.clickEntryDuration) }
+            if click { duration = max(duration, CanvasController.clickEntryDuration) }
             // A window gliding in from where it opened travels for at least a camera flight, and the
             // shadow's ease is timed against that same duration.
             let glides = from.map { $0 != p.worldRect.origin } ?? false
@@ -4949,7 +4952,7 @@ final class CanvasController {
             view.fly(to: aligned, completion: complete)
         } else {
             var duration = move == nil && view.camera.isClose(to: aligned) ? CanvasController.stayingDuration : CanvasView.cameraDuration
-            if clicked { duration = max(duration, CanvasController.clickEntryDuration) }
+            if click { duration = max(duration, CanvasController.clickEntryDuration) }
             view.animateCamera(to: aligned, duration: duration, moving: move.map { [(p, $0)] } ?? [], completion: complete)
             // One more full frame timed to land just before the seam.
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0, duration - 0.09)) { [weak self, weak p] in
@@ -5245,9 +5248,10 @@ final class CanvasController {
                     damping: PictureInPicture.Reference.enterDamping, completion: complete)
     }
 
-    /// The camera came to rest after the user moved it: nearly on a screen-sized window (near 1:1, its
-    /// edges nearly where they'd be on screen), it nudges the rest of the way on a quick spring and
-    /// enters it in the middle, as a double-click would (`WindowSnap`). True when it did.
+    /// The camera came to rest after the user moved it: nearly on a window (near 1:1, nearly where
+    /// it would sit on screen), it nudges the rest of the way on a quick spring and enters it in
+    /// the middle, as a centred entry would (`WindowSnap`, at `Settings.windowSnapStrength`).
+    /// True when it did.
     private func snapToWindow() -> Bool {
         guard Settings.snapToWindows, !handingOff, NSApp.isActive, activeProxy == nil, switcher == nil,
               !isShowingDesktop, addingWidgets == nil, !isSetupShowing else { return false }
@@ -5259,7 +5263,8 @@ final class CanvasController {
                                     tiledArea: tiledArea(of: p)).origin
             return WindowSnap.Window(rect: p.worldRect, spot: spot)
         }
-        guard let hit = WindowSnap.target(camera: view.camera, viewSize: view.bounds.size, visible: visible, windows: spots) else {
+        let strength: WindowSnap.Strength = Settings.windowSnapStrength == .normal ? .normal : .strong
+        guard let hit = WindowSnap.target(camera: view.camera, viewSize: view.bounds.size, visible: visible, windows: spots, strength: strength) else {
             return false
         }
         let p = windows[hit.index]
@@ -8007,8 +8012,9 @@ final class CanvasController {
             guard let p = passingThrough else { return }
             let point = viewPoint(global)
             let world = view.camera.toWorld(point)
-            view.noteClickEntering(p)
-            clickEnter(p, at: point, offset: CGPoint(x: world.x - p.worldRect.minX, y: world.y - p.worldRect.minY))
+            let offset = CGPoint(x: world.x - p.worldRect.minX, y: world.y - p.worldRect.minY)
+            view.noteClickEntering(p, at: point, offset: offset)
+            clickEnter(p, at: point, offset: offset)
         case .commandClick:
             // The clicks swapped: ⌘-click focuses the window where it is (a double-click can't, since
             // the single click flies at once).
@@ -8106,16 +8112,18 @@ final class CanvasController {
         return usedScaledPIDs.contains(front)
     }
 
-    /// A single click on a window on the canvas (or through to it, `PressTap`). Normally it enters at 1:1
-    /// around the clicked spot and a double-click brings it to the middle. Using windows at any zoom with
-    /// the clicks swapped (`Settings.scaledClickZooms`), the click does what the double-click does
-    /// otherwise: the camera flies to the window in the middle at once and it's focused (⌘-click focuses
-    /// it where it is instead: nothing waits for a second click).
-    private func clickEnter(_ p: WindowProxy, at point: CGPoint, offset: CGPoint) {
-        if view.scaledWindowsInUse, Settings.scaledClickZooms {
-            handoff(to: p)
+    /// A click on a window on the canvas (or through to it, `PressTap`) that enters it around the
+    /// clicked spot: the single click when `Settings.singleClickBehavior` is
+    /// `.enterAtClickPosition`, and the second click of a double-click when it is `.centerWindow`
+    /// (the view's `performWindowClick` picks between this and a centred entry). Using windows at
+    /// any zoom with the clicks swapped (`Settings.scaledClickZooms`), a first click still brings
+    /// the window to the middle at once (⌘-click focuses it where it is instead: nothing waits
+    /// for a second click); a double-click re-aiming at the clicked spot is not swapped back.
+    private func clickEnter(_ p: WindowProxy, at point: CGPoint, offset: CGPoint, double: Bool = false) {
+        if !double, view.scaledWindowsInUse, Settings.scaledClickZooms {
+            handoff(to: p, click: true)
         } else {
-            handoff(to: p, placement: .clicked(at: point, offset: offset))
+            handoff(to: p, placement: .clicked(at: point, offset: offset), click: !double)
         }
     }
 
