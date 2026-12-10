@@ -23,9 +23,17 @@ struct AXWindow: @unchecked Sendable {
     let element: AXUIElement
     let pid: pid_t
 
-    /// The timeout for every element this process talks to that has no timeout of its own. Window
-    /// elements never get one — and an element equal to one that has doesn't inherit it — so without
-    /// this a hung app holds a frame read for the system's six seconds. Set once, at launch.
+    /// Every window handle carries the short timeout itself: a window element doesn't inherit the
+    /// one set on its app element (nor the system-wide one), and without it a launching Electron app
+    /// held main-thread frame reads for the system's six seconds (measured 0.7–1.2 s stalls).
+    init(element: AXUIElement, pid: pid_t) {
+        self.element = element
+        self.pid = pid
+        AXUIElementSetMessagingTimeout(element, 0.25)
+    }
+
+    /// The timeout for every element this process talks to that has no timeout of its own. Set once,
+    /// at launch; window elements get their own in `init` above.
     static func installGlobalTimeout(_ seconds: Float) {
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), seconds)
     }

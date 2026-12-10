@@ -2694,7 +2694,11 @@ final class CanvasController {
     /// half a second. Accessibility is asked only for an app in use where it's drawn
     /// (`Settings.useScaledWindows`), which has the front and answers at once (public issue #11: Chrome's
     /// omnibar list, read against the scaled frame, hung from nothing and stood alone, up and to the left
-    /// of the omnibar), and for a window whose kept frame isn't its unscaled one either.
+    /// of the omnibar), and for a window whose kept frame isn't its unscaled one either. That frame is
+    /// fetched off the main thread and cached (`fetchAXFrame`): asked here, as it was, each measure was
+    /// a round trip on the main thread, up to the window's timeout per window of the app. Until the
+    /// first fetch lands the listed frame stands in, and the windows that just appeared are tried
+    /// against their parents again then (`retryAttachments`).
     private func unscaledFrame(of q: WindowProxy, listed: CGRect) -> CGRect {
         let usedWhereDrawn = usedScaledPIDs.contains(q.pid) || passingThrough?.pid == q.pid
         switch WindowSync.appFrameSource(listed: listed, kept: q.lastRealFrame, worldSize: q.worldRect.size,
@@ -2702,8 +2706,44 @@ final class CanvasController {
         case .listed: return listed
         case .kept: return q.lastRealFrame
         case .accessibility:
-            guard let real = q.ax?.frame, real.width > listed.width else { return listed }
-            return real
+            if let cached = q.cachedAXFrame, cached.width > listed.width,
+               abs(cached.width - q.worldRect.width) <= 2 { return cached }
+            fetchAXFrame(of: q)
+            return listed
+        }
+    }
+
+    /// This window's frame as Accessibility has it, asked on the Accessibility queue and kept on the
+    /// proxy when it lands: the next measure of a window of its app reads it from there, and the
+    /// standalone ones are tried against their parents again at once, since the measure that missed
+    /// them was made against the listed (scaled) frame.
+    private func fetchAXFrame(of q: WindowProxy) {
+        guard !q.axFrameFetchInFlight, let ax = q.ax else { return }
+        q.axFrameFetchInFlight = true
+        AXQueue.interactive.async { [weak self] in
+            let frame = ax.frame
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    q.axFrameFetchInFlight = false
+                    guard self.proxies[q.windowID] === q || self.away[q.windowID] === q,
+                          let frame, frame.width > 0 else { return }
+                    q.cachedAXFrame = frame
+                    self.retryAttachments(of: q)
+                }
+            }
+        }
+    }
+
+    /// Standalone windows of `parent`'s app that hang from it by the frame just fetched for it
+    /// (`fetchAXFrame`): tried against their parents again, as `attachNewWindows` tried them when
+    /// they appeared.
+    private func retryAttachments(of parent: WindowProxy) {
+        for child in view.proxies where child !== parent && child.pid == parent.pid && child.attachedTo == nil
+            && child.kind == .window && child.standsAlone && child.away == nil && !child.leaving {
+            let native = unscaledFrame(of: child, listed: child.lastRealFrame)
+            guard let found = attachmentParent(for: native, pid: child.pid, excluding: child.windowID) else { continue }
+            attach(child, to: found.proxy, native: native, parentNative: found.frame)
         }
     }
 
@@ -7090,8 +7130,10 @@ final class CanvasController {
                 if stillFront() { self.waitForWindow(of: ax.pid) }
                 return
             }
-            // The world may have moved on while we waited.
-            guard stillFront(), let real = ax.frame else { return }
+            // The world may have moved on while we waited, but the frame read off the main thread
+            // (`AXReading`) stands: asking again here held the main thread for the app's answer, and
+            // the listing puts any real move right.
+            guard stillFront() else { return }
             self.view.set(camera: target)
             if self.placeInFront(p, real: real, near: self.lastInView) { return self.windowWait.end(for: ax.pid) }
             self.adopt(p, ax: ax, real: real)
@@ -7212,7 +7254,9 @@ final class CanvasController {
             let camera = view.camera
             Task { @MainActor [weak self] in
                 guard let self, let p = await self.ensureProxy(windowID: id, pid: pid, camera: camera) else { return }
-                guard self.activeProxy?.pid == pid, let real = ax.frame else { return }
+                // The frame read off the main thread (`read`) stands, as in `absorbNow`: asking the
+                // app again here held the main thread, and the listing puts any real move right.
+                guard self.activeProxy?.pid == pid, let real = read.frame else { return }
                 self.adoptSibling(p, ax: ax, real: real)
             }
         }
@@ -7691,33 +7735,38 @@ final class CanvasController {
 
     /// The window back from full screen (macOS animates it home, about a second) and entered — it was, or
     /// its app's activation enters it (`leftFullScreenSpace`) — then filled. Gives up after `tries` tenths.
+    /// Whether it's back is asked on the window-list queue: both reads talk to the window server, and
+    /// neither belongs on the main thread ten times a second while macOS animates the window home.
     private func fillWhenBack(_ id: CGWindowID, tries: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if WindowList.onScreen(id) != nil, !Spaces.isInFullScreenSpace(id) {
-                    if self.activeProxy?.windowID == id {
-                        self.pullingBack.remove(id)
-                        return self.fillAndEnter()
-                    }
-                    // Another window of its app is the one in use (whose app's activation enters nothing new):
-                    // the canvas comes forward, and this one fills its area and is entered there.
-                    if let a = self.activeProxy, let p = self.proxies[id] ?? self.away[id], a.pid == p.pid {
-                        self.pullingBack.remove(id)
-                        if self.away[id] === p { self.comeBack(p) }
-                        Log.note("Full screen: \(p.appName) — \(p.title) is back; filling it")
-                        self.pendingPlacement = { [weak self, weak p] in
-                            guard let self, let p, self.view.proxies.contains(where: { $0 === p }) else { return }
-                            self.tileChoice(p, .fullScreen)
+        WindowList.queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            let back = WindowList.onScreen(id) != nil && !Spaces.isInFullScreenSpace(id)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if back {
+                        if self.activeProxy?.windowID == id {
+                            self.pullingBack.remove(id)
+                            return self.fillAndEnter()
                         }
-                        return self.show()
+                        // Another window of its app is the one in use (whose app's activation enters nothing new):
+                        // the canvas comes forward, and this one fills its area and is entered there.
+                        if let a = self.activeProxy, let p = self.proxies[id] ?? self.away[id], a.pid == p.pid {
+                            self.pullingBack.remove(id)
+                            if self.away[id] === p { self.comeBack(p) }
+                            Log.note("Full screen: \(p.appName) — \(p.title) is back; filling it")
+                            self.pendingPlacement = { [weak self, weak p] in
+                                guard let self, let p, self.view.proxies.contains(where: { $0 === p }) else { return }
+                                self.tileChoice(p, .fullScreen)
+                            }
+                            return self.show()
+                        }
                     }
+                    guard tries > 1 else {
+                        self.pullingBack.remove(id)
+                        return Log.note("Full screen: window \(id) didn't come back from full screen in time")
+                    }
+                    self.fillWhenBack(id, tries: tries - 1)
                 }
-                guard tries > 1 else {
-                    self.pullingBack.remove(id)
-                    return Log.note("Full screen: window \(id) didn't come back from full screen in time")
-                }
-                self.fillWhenBack(id, tries: tries - 1)
             }
         }
     }
