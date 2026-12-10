@@ -203,6 +203,24 @@ final class CanvasController {
     private var canvasOccluded = false
     /// The screen is locked or asleep, or the session is someone else's: no capture at all.
     private var asleep = false
+    /// A full-screen app's Space is in front, as `SpacesWatcher` last reported it (through takeover,
+    /// `noteFullScreenSpace`): while it is, this canvas's Desktop is not the front Space, and a listing
+    /// of the front Space is not a listing of it. Reconciling to one removed the proxies of windows
+    /// merely on the other Space. The watcher polls and hears of Space changes, so the report is fresh
+    /// enough for a listing's cadence without asking SkyLight on every listing.
+    private var inFullScreenSpace = false
+
+    /// `SpacesWatcher`'s word, forwarded by takeover (`Desk.fullScreenSpaceChanged`).
+    func noteFullScreenSpace(_ inFullScreen: Bool) {
+        inFullScreenSpace = inFullScreen
+    }
+
+    /// Whether a full-screen app's Space is in front now: the watcher's report while takeover runs,
+    /// SkyLight asked directly when it isn't (a listing's cadence, not a frame's).
+    private var isInFullScreenSpace: Bool {
+        env != nil ? inFullScreenSpace : Spaces.inFullScreenSpace()
+    }
+
     private let dormancy = DormancyMonitor()
     private var lastCaptureSummary = ""
     private var refreshTicks = 0
@@ -2193,7 +2211,7 @@ final class CanvasController {
     /// widgets: edit mode takes every window off the screen, and a listing would drop all their proxies.
     /// Nor with a window entered: the real desktop is the truth for that one, and the canvas isn't up.
     private func runDiff() {
-        guard !configuringRenderer, !listing, !asleep, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
+        guard !configuringRenderer, !listing, !asleep, !isInFullScreenSpace, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
         listing = true
         listingGeneration += 1
         let generation = listingGeneration
@@ -2286,7 +2304,11 @@ final class CanvasController {
     }
 
     private func reconcileNow(with list: [WindowInfo]) {
-        guard !configuringRenderer, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
+        // Never reconcile removals while a full-screen app's Space is in front (defence in depth beside
+        // `runDiff`'s guard, for the listings that reach here without it `listNow`, `syncNow`): the list
+        // is of that Space, not of the canvas's Desktop, and reconciling to it dropped every window
+        // merely living here. The next listing after leaving full screen puts things right.
+        guard !configuringRenderer, !isInFullScreenSpace, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
         // The last entered window survives going native-fullscreen, which puts it on another Space
         // and off this list — as long as it still exists at all.
         var keep = lastActiveProxy?.windowID
@@ -3222,10 +3244,12 @@ final class CanvasController {
                 p.away = why
                 Log.note("Away: \(p.appName) — \(p.title) \(why == .fullScreen ? "in full screen, on a Space of its own" : "minimized")")
                 showAway()
-            } else {
-                away[id] = nil   // on another Space: off the canvas, as before
-                mru.removeAll { $0 == id }
             }
+            // Neither: on another Space (a full-screen app's, most likely, not yet named as such). The
+            // proxy and its place in `mru` are kept, with `p.away` nil: `showAway` hides a nil entry,
+            // `comeBack` restores it where it was when its Space is front again, and `reviewAway`
+            // removes it for good once the window no longer exists. Deleting it here, as before, lost
+            // the window's place and recency for a Space switch that may last a moment.
         } else if let why, let p = proxies[id], p !== activeProxy, !handingOff {
             putAway(p, why)   // the last entered window, kept: minimized, or gone into full screen
         }
@@ -3841,7 +3865,7 @@ final class CanvasController {
             if onScreen.contains(centre) { return onScreen }
         }
         if let area = p.tile?.area, area.contains(centre) { return area }
-        return Tiling.page(containing: centre, screen: homeVisible)
+        return Tiling.page(bestMatching: p.worldRect, screen: homeVisible)
     }
 
     /// The area a tiled window is still in, screen-sized, for entering it lined up with the area.
@@ -3893,6 +3917,10 @@ final class CanvasController {
         view.bringToFront(p)
         view.release(p)   // placed on its own: it leaves its group
         let move = placement(p, in: rect, anchor: Tiling.anchor(for: preset.unit))
+        // Entering Full from anywhere else: where it was stands in `unzoomed`, whoever filled it
+        // (the green button's `zoom`, a popover choice, ⌃⌘F, a native-full-screen pull-back), so
+        // leaving Full puts it back there instead of wherever the fill left its standing rect.
+        if preset == .full, p.tile?.preset != .full { unzoomed[p.windowID] = p.worldRect }
         p.tile = Tiling.Tile(area: area, preset: preset)
         registerPlacementUndo(from: before, to: placementState(of: [p], landing: [move]), name: "Move & Resize")
         view.glide([move])
@@ -5668,10 +5696,14 @@ final class CanvasController {
         let live = renderer == .realWindows
         let listed = live || p.ax == nil ? snapshot(at: placedAt) : FrameSnapshot(frames: [:], camera: global(placedAt))
         let frame = live ? listed[p.windowID] ?? p.ax?.frame : p.ax?.frame ?? listed[p.windowID]
+        // In macOS's own full screen, on a Space of its own: its frame there is the screen's, not a
+        // place on the canvas, and reading it back through the entry camera landed the window a
+        // canvas away when it came home. Its standing place and last real frame stand instead.
+        let enteredFullScreen = Spaces.isInFullScreenSpace(p.windowID) || (!live && p.ax?.isFullScreen == true)
         if let resting = p.pip {
             // A tile, returned to 1:1 and used there (or a window that asked to become one, `beginPendingPip`):
             // its home on the canvas stands, whatever the camera. It shrinks from where it is into its corner.
-            if let f = frame, FrameSnapshot.hasSize(f) {
+            if let f = frame, FrameSnapshot.hasSize(f), !enteredFullScreen {
                 p.placedNatively(at: f)
                 if NSApp.isActive {
                     p.pipShown = PipFrame(origin: toView(f.origin), scale: 1)
@@ -5690,7 +5722,7 @@ final class CanvasController {
             scheduleCapturePass()
             return
         }
-        if let f = frame, FrameSnapshot.hasSize(f) {
+        if let f = frame, FrameSnapshot.hasSize(f), !enteredFullScreen {
             if let other = desk?.canvas(holding: f), other !== self {
                 // Moved to another display while in use: it lives on that display's canvas from now.
                 desk?.move(p.windowID, from: self, to: other)
@@ -7235,9 +7267,14 @@ final class CanvasController {
         liftWindow(p)
         p.ax = ax
         let before = p.worldRect.origin
-        p.movedByUser(to: real, seenThrough: globalCamera)
-        noteAttachmentOffset(p)
-        movedForReal(p, from: before)
+        // Where the canvas has it already (macOS put it, or left it, there): its place stands, as in
+        // `leaveEntered`'s siblings. Read through the camera it was placed at, as `windowMoved` does,
+        // not the camera now: the canvas may already be moving.
+        if !real.isClose(to: p.lastRealFrame) {
+            p.movedByUser(to: real, seenThrough: global(enteredCamera ?? view.camera))
+            noteAttachmentOffset(p)
+            movedForReal(p, from: before)
+        }
         view.bringToFront(p)
         enter(p, realFrame: real, activateApp: false)
     }
@@ -7470,14 +7507,19 @@ final class CanvasController {
         let ax = AXWindow(element: element, pid: pid)
         AXQueue.interactive.async { [weak self] in
             guard let id = ax.windowID else { return }
+            // Read with the id, off the main thread: a window going into macOS's full screen moves
+            // and resizes as it goes, and its full-screen frame, read back through the entry camera,
+            // is not a move the user made.
+            let fullScreen = ax.isFullScreen
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.windowMoved(pid: pid, id: id) }
+                MainActor.assumeIsolated { self?.windowMoved(pid: pid, id: id, fullScreen: fullScreen) }
             }
         }
     }
 
-    private func windowMoved(pid: pid_t, id: CGWindowID) {
-        guard let entered = activeProxy, pid == entered.pid, !NSApp.isActive, !handingOff,
+    private func windowMoved(pid: pid_t, id: CGWindowID, fullScreen: Bool) {
+        guard !fullScreen,
+              let entered = activeProxy, pid == entered.pid, !NSApp.isActive, !handingOff,
               let p = proxies[id], p.kind == .window,
               let w = WindowList.onScreen(id), FrameSnapshot.hasSize(w.bounds), !w.bounds.isClose(to: p.lastRealFrame) else { return }
         // Onto another display: the return read moves it to that display's canvas; nothing to do here.

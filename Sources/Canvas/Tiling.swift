@@ -191,6 +191,32 @@ enum Tiling {
         return CGRect(x: screen.minX + i * pitchX, y: screen.minY + j * pitchY, width: screen.width, height: screen.height)
     }
 
+    /// The page a rect belongs to: the one it overlaps most, among the page its centre is on and that
+    /// page's eight neighbours. A window straddling a page boundary is mostly on one side of it, and
+    /// tiled in that side's page, not a whole page away on the side its centre happens to fall. The
+    /// centre page wins a tie, as `page(containing:)` had it: only a strictly larger overlap wins.
+    static func page(bestMatching rect: CGRect, screen: CGRect, gutter: CGFloat = pageGutter) -> CGRect {
+        func overlap(_ page: CGRect) -> CGFloat {
+            let shared = rect.intersection(page)
+            return shared.isNull ? 0 : shared.width * shared.height
+        }
+        let centre = page(containing: CGPoint(x: rect.midX, y: rect.midY), screen: screen, gutter: gutter)
+        let pitchX = screen.width + gutter, pitchY = screen.height + gutter
+        var best = centre
+        var bestOverlap = overlap(centre)
+        for dy in [-pitchY, 0, pitchY] {
+            for dx in [-pitchX, 0, pitchX] where dx != 0 || dy != 0 {
+                let candidate = centre.offsetBy(dx: dx, dy: dy)
+                let area = overlap(candidate)
+                if area > bestOverlap {
+                    best = candidate
+                    bestOverlap = area
+                }
+            }
+        }
+        return best
+    }
+
     /// The unit cells of an arrangement, in reading order: `columns` across and `rows` down.
     static func cells(columns: Int, rows: Int) -> [CGRect] {
         guard columns > 0, rows > 0 else { return [] }
