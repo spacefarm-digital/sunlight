@@ -20,7 +20,7 @@ final class CanvasView: NSView {
     static let snapDistance: CGFloat = 8
     /// How long a window takes to settle onto the grid when it's let go.
     nonisolated static let snapDuration: CFTimeInterval = 0.16
-    nonisolated static let cameraDuration: CFTimeInterval = 0.42
+    nonisolated static let cameraDuration: CFTimeInterval = 0.25
     /// Bloom's ring rippling out from an arriving window's edges: how long, and how far (screen points).
     nonisolated static let ringDuration: CFTimeInterval = 0.45
     static let ringReach: CGFloat = 24
