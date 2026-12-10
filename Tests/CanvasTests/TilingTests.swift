@@ -70,6 +70,32 @@ final class TilingTests: XCTestCase {
         XCTAssertEqual(Tiling.page(containing: CGPoint(x: 1512 + 100, y: 400), screen: screen), home)
     }
 
+    func testPageBestMatchingPicksThePageAMWindowStraddlesInto() {
+        func centre(of r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+        // Mostly in the page to the right: that page, not page 0.
+        let right = CGRect(x: 1400, y: 100, width: 800, height: 600)
+        XCTAssertEqual(Tiling.page(bestMatching: right, screen: screen), Tiling.page(containing: centre(of: right), screen: screen))
+        XCTAssertEqual(Tiling.page(bestMatching: right, screen: screen).minX, 1512 + 240)
+        // Mostly in page 0, reaching a little into the one below: page 0 stands.
+        let home = CGRect(x: 100, y: 600, width: 700, height: 600)
+        XCTAssertEqual(Tiling.page(bestMatching: home, screen: screen), screen)
+        // Wholly in the page below-left: that page.
+        let belowLeft = CGRect(x: -1600, y: 1200, width: 500, height: 400)
+        XCTAssertEqual(Tiling.page(bestMatching: belowLeft, screen: screen),
+                       Tiling.page(containing: centre(of: belowLeft), screen: screen))
+    }
+
+    func testPageBestMatchingCentrePageWinsATie() {
+        // Centred in the gutter between page 0 and the page right: equal overlap with each, and the
+        // centre page's win stands, as `page(containing:)` had it.
+        let gutterMidX = screen.maxX + Tiling.pageGutter / 2
+        let tied = CGRect(x: gutterMidX - 240, y: 100, width: 480, height: 600)
+        XCTAssertEqual(Tiling.page(bestMatching: tied, screen: screen),
+                       Tiling.page(containing: CGPoint(x: tied.midX, y: tied.midY), screen: screen))
+        // A small window wholly in page 0 matches page 0.
+        XCTAssertEqual(Tiling.page(bestMatching: CGRect(x: 100, y: 100, width: 300, height: 300), screen: screen), screen)
+    }
+
     func testCellsAreInReadingOrder() {
         let cells = Tiling.cells(columns: 2, rows: 2)
         XCTAssertEqual(cells.count, 4)

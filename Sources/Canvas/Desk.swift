@@ -393,6 +393,12 @@ final class Desk {
         }
     }
 
+    /// Whether a full-screen app's Space is in front, as `SpacesWatcher` reports it (through takeover):
+    /// every canvas keeps the word, so none reconciles removals on a Space that isn't its Desktop.
+    func fullScreenSpaceChanged(_ inFullScreen: Bool) {
+        canvases.forEach { $0.noteFullScreenSpace(inFullScreen) }
+    }
+
     /// A full-screen app's Space was in front and the canvas's Desktop is again (`SpacesWatcher.onLeftFullScreen`).
     func leftFullScreenSpace() {
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
