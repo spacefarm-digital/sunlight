@@ -104,6 +104,31 @@ enum Handoff {
         return origin
     }
 
+    /// A link can activate a window drawn above the screen while Accessibility reports its
+    /// native frame below the menu bar. Enter in place only if both frames are in view.
+    static func mostlyOffScreen(real: CGRect, drawn: CGRect, visible: CGRect) -> Bool {
+        func mostlyHidden(_ frame: CGRect) -> Bool {
+            let shown = visible.intersection(frame)
+            return shown.isNull || shown.width * shown.height < frame.width * frame.height / 2
+        }
+        return mostlyHidden(real) || mostlyHidden(drawn)
+    }
+
+    /// Following an existing window is independent of where new windows open. A sibling may
+    /// also have been dragged since the last listing. Respect that move unless its frame
+    /// still matches the native position Sunlight requested below the menu bar.
+    enum Activation {
+        case external
+        case sibling(atLastFrame: Bool)
+
+        func shouldFollow(mostlyOff: Bool, atCanvasPosition: Bool, placesNewWindows: Bool) -> Bool {
+            switch self {
+            case .external: return mostlyOff || (placesNewWindows && !atCanvasPosition)
+            case .sibling(let unchanged): return mostlyOff && (unchanged || atCanvasPosition)
+            }
+        }
+    }
+
     /// The 1:1 camera at which a world rect sits exactly over a frame in view coordinates.
     static func cameraAligning(_ rect: CGRect, with frame: CGRect) -> Camera {
         Camera(origin: CGPoint(x: rect.minX - frame.minX, y: rect.minY - frame.minY), zoom: 1)

@@ -5705,7 +5705,9 @@ final class CanvasController {
         if live {
             // Its app's other windows likewise; the listing then has nothing of this app's left to read.
             for q in proxies.values where q.pid == p.pid && q !== p && q.kind == .window && q.away == nil && q.pip == nil {
-                guard let f = listed[q.windowID], FrameSnapshot.hasSize(f), !f.isClose(to: q.lastRealFrame), !q.sizeHeld else { continue }
+                // A sibling we're already travelling to belongs to the canvas again.
+                guard q.owner == .user, let f = listed[q.windowID], FrameSnapshot.hasSize(f),
+                      !f.isClose(to: q.lastRealFrame), !q.sizeHeld else { continue }
                 let before = q.worldRect.origin
                 q.movedByUser(to: f, seenThrough: listed.camera)
                 movedForReal(q, from: before)
@@ -7113,10 +7115,9 @@ final class CanvasController {
         // it there, the window drawn at its place all the way (`known`), as it was before the click.
         // Likewise one that is where the canvas has it but mostly off the screen (the canvas has it
         // a screen away from the window the user was in): entered where it is, it stayed off the screen.
-        let screen = toGlobal(visibleTopLeft)
-        let shown = screen.intersection(real)
-        let mostlyOff = shown.isNull || shown.width * shown.height < real.width * real.height / 2
-        if renderer == .realWindows, placesNewWindows, p.standsAlone, p.kind == .window, !sitsWhereCanvasHasIt(p, real: real) || mostlyOff {
+        let mostlyOff = Handoff.mostlyOffScreen(real: toView(real), drawn: view.camera.toScreen(p.worldRect), visible: visibleTopLeft)
+        if canFollow(p), Handoff.Activation.external.shouldFollow(mostlyOff: mostlyOff,
+                atCanvasPosition: sitsWhereCanvasHasIt(p, real: real), placesNewWindows: placesNewWindows) {
             Log.note("Absorb: \(p.appName) — \(p.title) came up at \(real.integral.origin), \(mostlyOff ? "mostly off the screen" : "not where the canvas has it") — over to it")
             if let ax { p.ax = ax }
             p.owner = .canvas
@@ -7142,6 +7143,11 @@ final class CanvasController {
                 }
             }
         }
+    }
+
+    private func canFollow(_ p: WindowProxy) -> Bool {
+        renderer == .realWindows && p.standsAlone && p.pip == nil &&
+            restoring == nil && addingWidgets == nil && !handingOff
     }
 
     /// Whether a window in front at 1:1 sits natively where the canvas draws it at the camera now: the
@@ -7222,10 +7228,10 @@ final class CanvasController {
         if placeInFront(p, real: real, near: activeProxy) { return }
         // Still where `alignSiblings` put it, out of view (⌘` to it): its place on the canvas is the truth,
         // and the canvas goes over to it there rather than taking it in off the edge of the screen.
-        let screen = toGlobal(visibleTopLeft)
-        let shown = screen.intersection(real)
-        let mostlyOff = shown.isNull || shown.width * shown.height < real.width * real.height / 2
-        if renderer == .realWindows, real.isClose(to: p.lastRealFrame), mostlyOff, placesNewWindows {
+        let mostlyOff = Handoff.mostlyOffScreen(real: toView(real), drawn: view.camera.toScreen(p.worldRect), visible: visibleTopLeft)
+        let activation = Handoff.Activation.sibling(atLastFrame: real.isClose(to: p.lastRealFrame))
+        if canFollow(p), activation.shouldFollow(mostlyOff: mostlyOff,
+                atCanvasPosition: sitsWhereCanvasHasIt(p, real: real), placesNewWindows: placesNewWindows) {
             p.ax = ax
             p.owner = .canvas   // its place on the canvas is the truth; the canvas goes over to it
             Log.note("Absorb: sibling \(p.appName) — \(p.title) is off screen where the canvas has it — over to it")
