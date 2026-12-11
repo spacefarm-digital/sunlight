@@ -73,7 +73,23 @@ final class HandoffTests: XCTestCase {
         let real = CGRect(origin: origin, size: browser.size)
         XCTAssertEqual(drawn.minY, -916)
         XCTAssertEqual(real.minY, 33)
-        XCTAssertTrue(Handoff.mostlyOffScreen(real: real, drawn: drawn, visible: screen))
+        let off = Handoff.mostlyOffScreen(real: real, drawn: drawn, visible: screen)
+        XCTAssertTrue(off)
+        let sibling = Handoff.Activation.sibling(atLastFrame: real.isClose(to: drawn))
+        for placing in [false, true] {
+            XCTAssertTrue(Handoff.Activation.external.shouldFollow(mostlyOff: off, atCanvasPosition: true, placesNewWindows: placing))
+            XCTAssertTrue(sibling.shouldFollow(mostlyOff: off, atCanvasPosition: true, placesNewWindows: placing))
+        }
+    }
+
+    func testActivationRespectsUserMovesAndVisibleWindows() {
+        let moved = Handoff.Activation.sibling(atLastFrame: false)
+        let unchanged = Handoff.Activation.sibling(atLastFrame: true)
+        XCTAssertFalse(moved.shouldFollow(mostlyOff: true, atCanvasPosition: false, placesNewWindows: true))
+        XCTAssertTrue(unchanged.shouldFollow(mostlyOff: true, atCanvasPosition: false, placesNewWindows: false))
+        XCTAssertFalse(unchanged.shouldFollow(mostlyOff: false, atCanvasPosition: true, placesNewWindows: true))
+        XCTAssertFalse(Handoff.Activation.external.shouldFollow(mostlyOff: false, atCanvasPosition: false, placesNewWindows: false))
+        XCTAssertTrue(Handoff.Activation.external.shouldFollow(mostlyOff: false, atCanvasPosition: false, placesNewWindows: true))
     }
 
     func testActivationKeepsHalfVisibleWindowInPlaceAndChecksNativeFrame() {
