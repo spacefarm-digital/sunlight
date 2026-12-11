@@ -104,6 +104,16 @@ enum Handoff {
         return origin
     }
 
+    /// A link can activate a window drawn above the screen while Accessibility reports its
+    /// native frame below the menu bar. Enter in place only if both frames are in view.
+    static func mostlyOffScreen(real: CGRect, drawn: CGRect, visible: CGRect) -> Bool {
+        func mostlyHidden(_ frame: CGRect) -> Bool {
+            let shown = visible.intersection(frame)
+            return shown.isNull || shown.width * shown.height < frame.width * frame.height / 2
+        }
+        return mostlyHidden(real) || mostlyHidden(drawn)
+    }
+
     /// The 1:1 camera at which a world rect sits exactly over a frame in view coordinates.
     static func cameraAligning(_ rect: CGRect, with frame: CGRect) -> Camera {
         Camera(origin: CGPoint(x: rect.minX - frame.minX, y: rect.minY - frame.minY), zoom: 1)

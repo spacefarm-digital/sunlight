@@ -63,6 +63,26 @@ final class HandoffTests: XCTestCase {
         XCTAssertNotNil(p.inPlace, "a tiled window keeps its place in its area")
     }
 
+    func testExternalActivationFollowsWindowDrawnAboveMenuBar() {
+        let screen = CGRect(x: 0, y: 33, width: 1512, height: 949)
+        let editor = CGRect(x: 0, y: 965, width: 1382, height: 917)
+        let browser = CGRect(x: 0, y: 0, width: 1496, height: 933)
+        let camera = Handoff.plan(.centered, rect: editor, camera: Camera(), visible: screen, scale: scale).camera
+        let drawn = camera.toScreen(browser)
+        let origin = Handoff.nativeOrigin(of: browser.origin, at: camera, scale: scale, top: screen.minY)
+        let real = CGRect(origin: origin, size: browser.size)
+        XCTAssertEqual(drawn.minY, -916)
+        XCTAssertEqual(real.minY, 33)
+        XCTAssertTrue(Handoff.mostlyOffScreen(real: real, drawn: drawn, visible: screen))
+    }
+
+    func testActivationKeepsHalfVisibleWindowInPlaceAndChecksNativeFrame() {
+        let real = CGRect(x: 100, y: visible.minY, width: 800, height: 600)
+        let half = real.offsetBy(dx: 0, dy: -300)
+        XCTAssertFalse(Handoff.mostlyOffScreen(real: real, drawn: half, visible: visible))
+        XCTAssertTrue(Handoff.mostlyOffScreen(real: real.offsetBy(dx: -600, dy: 0), drawn: real, visible: visible))
+    }
+
     // MARK: The camera
 
     func testTheCameraShowsTheWindowAtItsOrigin() {

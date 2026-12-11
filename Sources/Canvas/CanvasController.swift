@@ -7113,9 +7113,7 @@ final class CanvasController {
         // it there, the window drawn at its place all the way (`known`), as it was before the click.
         // Likewise one that is where the canvas has it but mostly off the screen (the canvas has it
         // a screen away from the window the user was in): entered where it is, it stayed off the screen.
-        let screen = toGlobal(visibleTopLeft)
-        let shown = screen.intersection(real)
-        let mostlyOff = shown.isNull || shown.width * shown.height < real.width * real.height / 2
+        let mostlyOff = Handoff.mostlyOffScreen(real: toView(real), drawn: view.camera.toScreen(p.worldRect), visible: visibleTopLeft)
         if renderer == .realWindows, placesNewWindows, p.standsAlone, p.kind == .window, !sitsWhereCanvasHasIt(p, real: real) || mostlyOff {
             Log.note("Absorb: \(p.appName) — \(p.title) came up at \(real.integral.origin), \(mostlyOff ? "mostly off the screen" : "not where the canvas has it") — over to it")
             if let ax { p.ax = ax }
@@ -7222,9 +7220,7 @@ final class CanvasController {
         if placeInFront(p, real: real, near: activeProxy) { return }
         // Still where `alignSiblings` put it, out of view (⌘` to it): its place on the canvas is the truth,
         // and the canvas goes over to it there rather than taking it in off the edge of the screen.
-        let screen = toGlobal(visibleTopLeft)
-        let shown = screen.intersection(real)
-        let mostlyOff = shown.isNull || shown.width * shown.height < real.width * real.height / 2
+        let mostlyOff = Handoff.mostlyOffScreen(real: toView(real), drawn: view.camera.toScreen(p.worldRect), visible: visibleTopLeft)
         if renderer == .realWindows, real.isClose(to: p.lastRealFrame), mostlyOff, placesNewWindows {
             p.ax = ax
             p.owner = .canvas   // its place on the canvas is the truth; the canvas goes over to it
