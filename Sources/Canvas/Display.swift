@@ -89,6 +89,12 @@ struct Display: Equatable, Sendable {
         return displays.indices.min { distance(centre, to: displays[$0].frame) < distance(centre, to: displays[$1].frame) }
     }
 
+    /// Only hand a window over once its native frame is on the requested display.
+    func receivedMove(frame: CGRect?, among displays: [Display]) -> Bool {
+        guard let frame, !frame.isEmpty, let i = Display.index(for: frame, in: displays) else { return false }
+        return displays[i] == self
+    }
+
     /// Which display a global point is on, else the nearest.
     static func index(for point: CGPoint, in displays: [Display]) -> Int? {
         index(for: CGRect(origin: point, size: .zero), in: displays)

@@ -155,13 +155,12 @@ final class Desk {
         owner[id] = nil
     }
 
-    /// The window was moved to another display for real: it goes to that display's canvas, which lists
-    /// it now unless the move is still to be made (`listing` false).
-    func move(_ id: CGWindowID, from: CanvasController, to: CanvasController, listing: Bool = true) {
+    /// The window moved for real. Its new canvas can list it now.
+    func move(_ id: CGWindowID, from: CanvasController, to: CanvasController) {
         Log.note("Displays: window \(id) moved from \(from.display.name) to \(to.display.name)")
         owner[id] = to.display.uuid
         from.letGo(of: id)
-        if listing { to.scheduleDiff() }
+        to.scheduleDiff()
     }
 
     /// The canvases left to right (then top to bottom), as the displays are arranged.
