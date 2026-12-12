@@ -203,23 +203,30 @@ final class CanvasController {
     private var canvasOccluded = false
     /// The screen is locked or asleep, or the session is someone else's: no capture at all.
     private var asleep = false
-    /// A full-screen app's Space is in front, as `SpacesWatcher` last reported it (through takeover,
-    /// `noteFullScreenSpace`): while it is, this canvas's Desktop is not the front Space, and a listing
-    /// of the front Space is not a listing of it. Reconciling to one removed the proxies of windows
-    /// merely on the other Space. The watcher polls and hears of Space changes, so the report is fresh
-    /// enough for a listing's cadence without asking SkyLight on every listing.
-    private var inFullScreenSpace = false
+    /// The displays with a full-screen app's Space in front (`noteFullScreenSpaces`). While this canvas's
+    /// display is one, its Desktop isn't what's on screen, and a listing of the front Space is not a
+    /// listing of it: reconciling to one removed the proxies of windows merely on the other Space. A full
+    /// screen on another display doesn't stop this canvas; it leaves the windows over there alone
+    /// (`reconcileNow`). The watcher polls and hears of Space changes, so the report is fresh enough for
+    /// a listing's cadence without asking SkyLight on every listing.
+    private var fullScreenDisplays: Set<String> = []
 
     /// `SpacesWatcher`'s word, forwarded by takeover (`Desk.fullScreenSpaceChanged`).
-    func noteFullScreenSpace(_ inFullScreen: Bool) {
-        inFullScreenSpace = inFullScreen
+    func noteFullScreenSpaces(_ fullScreen: Set<String>) {
+        fullScreenDisplays = fullScreen
     }
 
-    /// Whether a full-screen app's Space is in front now: the watcher's report while takeover runs,
-    /// SkyLight asked directly when it isn't (a listing's cadence, not a frame's).
-    private var isInFullScreenSpace: Bool {
-        env != nil ? inFullScreenSpace : Spaces.inFullScreenSpace()
+    /// The watcher's report while takeover runs, SkyLight asked directly when it isn't (a listing's
+    /// cadence, not a frame's).
+    private var fullScreenInFront: Set<String> {
+        env != nil ? fullScreenDisplays : Spaces.displaysInFullScreen()
     }
+
+    /// Whether a full-screen app's Space is in front on any display.
+    private var isInFullScreenSpace: Bool { !fullScreenInFront.isEmpty }
+
+    /// Whether this canvas's own display is showing a full-screen app's Space.
+    var isDisplayInFullScreen: Bool { Spaces.isCovered(display: display.uuid, by: fullScreenInFront) }
 
     private let dormancy = DormancyMonitor()
     private var lastCaptureSummary = ""
@@ -2211,7 +2218,7 @@ final class CanvasController {
     /// widgets: edit mode takes every window off the screen, and a listing would drop all their proxies.
     /// Nor with a window entered: the real desktop is the truth for that one, and the canvas isn't up.
     private func runDiff() {
-        guard !configuringRenderer, !listing, !asleep, !isInFullScreenSpace, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
+        guard !configuringRenderer, !listing, !asleep, !isDisplayInFullScreen, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
         listing = true
         listingGeneration += 1
         let generation = listingGeneration
@@ -2304,11 +2311,11 @@ final class CanvasController {
     }
 
     private func reconcileNow(with list: [WindowInfo]) {
-        // Never reconcile removals while a full-screen app's Space is in front (defence in depth beside
+        // Never reconcile removals while this display shows a full-screen app's Space (defence in depth beside
         // `runDiff`'s guard, for the listings that reach here without it `listNow`, `syncNow`): the list
         // is of that Space, not of the canvas's Desktop, and reconciling to it dropped every window
         // merely living here. The next listing after leaving full screen puts things right.
-        guard !configuringRenderer, !isInFullScreenSpace, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
+        guard !configuringRenderer, !isDisplayInFullScreen, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
         // The last entered window survives going native-fullscreen, which puts it on another Space
         // and off this list — as long as it still exists at all.
         var keep = lastActiveProxy?.windowID
@@ -2321,8 +2328,14 @@ final class CanvasController {
                      zoom: view.camera.zoom)
         recheckClosedByApp(listed: list)
         sweepFrontApp()
+        // Another display showing a full-screen app: what's listed there is that app's Space, not a
+        // Desktop, so none of it is taken in or moved; its windows keep their places until it's back.
+        let fullScreen = fullScreenInFront
+        let covered = fullScreen.isEmpty ? [] : Display.all.filter { Spaces.isCovered(display: $0.uuid, by: fullScreen) }.map(\.frame)
         let wanted = list.filter {
             if closedByApp[$0.id] != nil { return false }
+            let centre = CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)
+            if covered.contains(where: { $0.contains(centre) }) { return false }
             if renderer == .realWindows, let p = proxies[$0.id], p.pid == $0.pid { return true }
             // Each window is on one display's canvas (`Desk.owner`).
             return (isCanvasMaterial($0) || isWidget($0)) && (desk?.canvas(forWindow: $0.id, frame: $0.bounds) ?? self) === self
@@ -8269,7 +8282,7 @@ final class CanvasController {
     /// A window was entered from another display's canvas: this one stays up, in front of its display,
     /// and goes on listing and showing its windows (live ones too, on an add-on with a lease per canvas).
     func standUp() {
-        guard !paused, activeProxy == nil, !asleep else { return }
+        guard !paused, activeProxy == nil, !asleep, !isDisplayInFullScreen else { return }
         if !realWindowsPresented { window.orderFrontRegardless() }
         scheduleDiff()
     }

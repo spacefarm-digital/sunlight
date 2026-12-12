@@ -144,7 +144,17 @@ enum Spaces {
 
     /// Whether a display's current Space is a full-screen app's.
     static func inFullScreenSpace(_ displays: [Display] = read()) -> Bool {
-        displays.contains { d in d.spaces.first { $0.id == d.current }?.kind == .fullScreen }
+        !displaysInFullScreen(displays).isEmpty
+    }
+
+    /// The displays showing a full-screen app's Space now, by identifier.
+    static func displaysInFullScreen(_ displays: [Display] = read()) -> Set<String> {
+        Set(displays.filter { d in d.spaces.first { $0.id == d.current }?.kind == .fullScreen }.map(\.identifier))
+    }
+
+    /// Whether the display with this UUID is one of them ("Main" stands for every display).
+    static func isCovered(display uuid: String, by fullScreen: Set<String>) -> Bool {
+        fullScreen.contains(uuid) || fullScreen.contains("Main")
     }
 
     /// Whether `window` is on a full-screen app's Space: in macOS's own full screen, whatever its app says.
@@ -274,11 +284,11 @@ final class DockSpaces: Spaces.Mover, @unchecked Sendable {
 
 /// Watches for a Desktop appearing (Mission Control's +, a display's own Desktops coming back) and for
 /// the Space changing, while takeover is on. A short while after there are Desktops to fold,
-/// `onDesktopsToFold`; `onFullScreenChanged` says whether a full-screen app's Space is in front, and
+/// `onDesktopsToFold`; `onFullScreenChanged` says which displays have a full-screen app's Space in front, and
 /// `onFullScreenSpaces` whether there's one at all.
 @MainActor
 final class SpacesWatcher {
-    var onFullScreenChanged: ((Bool) -> Void)?
+    var onFullScreenChanged: ((Set<String>) -> Void)?
     var onFullScreenSpaces: ((Bool) -> Void)?
     /// A full-screen app's Space was in front and isn't any more: the person stepped back out of it, or the
     /// app left full screen.
@@ -329,8 +339,7 @@ final class SpacesWatcher {
 
     private func check() {
         let displays = Spaces.read()
-        let inFullScreen = Spaces.inFullScreenSpace(displays)
-        onFullScreenChanged?(inFullScreen)
+        onFullScreenChanged?(Spaces.displaysInFullScreen(displays))
         onFullScreenSpaces?(Spaces.hasFullScreenSpaces(displays))
         let front = Spaces.frontFullScreenSpaces(displays)
         if let before = frontFullScreen {

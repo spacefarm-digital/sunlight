@@ -31,6 +31,16 @@ final class SpacesTests: XCTestCase {
         XCTAssertEqual(Spaces.frontFullScreenSpaces(displays), [9])
     }
 
+    func testAFullScreenAppCoversOnlyItsOwnDisplay() {
+        let displays = Spaces.displays(from: raw([("A", current: 1, spaces: [(1, 0)]), ("B", current: 12, spaces: [(5, 0), (12, 4)])]))
+        let fullScreen = Spaces.displaysInFullScreen(displays)
+        XCTAssertEqual(fullScreen, ["B"])
+        XCTAssertFalse(Spaces.isCovered(display: "A", by: fullScreen))
+        XCTAssertTrue(Spaces.isCovered(display: "B", by: fullScreen))
+        // Displays have separate Spaces off: the one entry stands for every display.
+        XCTAssertTrue(Spaces.isCovered(display: "A", by: ["Main"]))
+    }
+
     func testAFullScreenAppsSpaceIsSeen() {
         let displays = Spaces.displays(from: raw([("A", current: 1, spaces: [(1, 0), (9, 4)])]))
         XCTAssertTrue(Spaces.hasFullScreenSpaces(displays))

@@ -122,8 +122,11 @@ final class Desk {
     var current: CanvasController { canvases.first(where: \.isEntered) ?? pointed }
 
     /// Every canvas but `c` in front, under it: Sunlight came forward through one of them.
-    func bringForward(besides c: CanvasController) {
-        for other in canvases where other !== c && !other.paused { other.window.orderFrontRegardless() }
+    func bringForward(besides c: CanvasController? = nil) {
+        // Not over a full-screen app on another display: there's no Desktop there to lay a canvas on.
+        for other in canvases where other !== c && !other.paused && !other.isDisplayInFullScreen {
+            other.window.orderFrontRegardless()
+        }
     }
 
     // MARK: Which canvas a window is on
@@ -393,14 +396,16 @@ final class Desk {
         }
     }
 
-    /// Whether a full-screen app's Space is in front, as `SpacesWatcher` reports it (through takeover):
-    /// every canvas keeps the word, so none reconciles removals on a Space that isn't its Desktop.
-    func fullScreenSpaceChanged(_ inFullScreen: Bool) {
-        canvases.forEach { $0.noteFullScreenSpace(inFullScreen) }
+    /// The displays with a full-screen app's Space in front, as `SpacesWatcher` reports them (through
+    /// takeover): every canvas keeps the word, so none reconciles removals on a Space that isn't its Desktop.
+    func fullScreenSpaceChanged(_ fullScreen: Set<String>) {
+        canvases.forEach { $0.noteFullScreenSpaces(fullScreen) }
     }
 
     /// A full-screen app's Space was in front and the canvas's Desktop is again (`SpacesWatcher.onLeftFullScreen`).
     func leftFullScreenSpace() {
+        // A canvas kept off that display meanwhile (`bringForward`) comes up now.
+        if NSApp.isActive { bringForward() }
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
         (canvases.first { $0.hasWindows(of: app.processIdentifier) } ?? current).leftFullScreenSpace(app)
     }

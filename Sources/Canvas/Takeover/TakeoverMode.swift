@@ -59,9 +59,9 @@ final class TakeoverMode {
         watcher.onWindowMiniaturized = { [weak canvas] pid, element in canvas?.windowMiniaturized(pid: pid, element: element) }
         watcher.onWindowMoved = { [weak canvas] pid, element in canvas?.windowMoved(pid: pid, element: element) }
         watcher.onEnteredWindowDestroyed = { [weak canvas] pid in canvas?.enteredWindowDestroyed(pid: pid) }
-        spaces.onFullScreenChanged = { [keyTap, weak canvas] inFullScreen in
-            keyTap.update(inFullScreenSpace: inFullScreen)
-            canvas?.fullScreenSpaceChanged(inFullScreen)   // the canvases keep the word too: no reconciling removals from a full-screen Space
+        spaces.onFullScreenChanged = { [keyTap, weak canvas] fullScreen in
+            keyTap.update(inFullScreenSpace: !fullScreen.isEmpty)
+            canvas?.fullScreenSpaceChanged(fullScreen)   // the canvases keep the word too: no reconciling removals from a full-screen Space
         }
         spaces.onFullScreenSpaces = { [keyTap] any in keyTap.update(hasFullScreenSpaces: any) }
         spaces.onLeftFullScreen = { [weak canvas] in canvas?.leftFullScreenSpace() }
