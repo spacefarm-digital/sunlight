@@ -53,4 +53,14 @@ final class DisplayTests: XCTestCase {
         XCTAssertEqual(home.toScreen(CGPoint(x: -1800, y: 100)), CGPoint(x: 120, y: 100))
         XCTAssertEqual(home.global(viewOrigin: o).toScreen(CGPoint(x: -1800, y: 100)), CGPoint(x: -1800, y: 100))
     }
+
+    func testTransferRequiresAConfirmedMoveToTheRequestedDisplay() {
+        let left = display(CGRect(x: 0, y: 0, width: 1000, height: 800))
+        let right = display(CGRect(x: 1000, y: 0, width: 1000, height: 800))
+        let displays = [left, right]
+        XCTAssertFalse(right.receivedMove(frame: nil, among: displays))
+        XCTAssertFalse(right.receivedMove(frame: left.visible, among: displays))
+        XCTAssertFalse(right.receivedMove(frame: right.visible, among: [left]))
+        XCTAssertTrue(right.receivedMove(frame: right.visible, among: displays))
+    }
 }
