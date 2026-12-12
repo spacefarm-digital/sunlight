@@ -46,6 +46,18 @@ final class DisplayTests: XCTestCase {
         XCTAssertEqual(global.toWorld(inGlobal).x, world.x, accuracy: 1e-9)
     }
 
+    func testMovingTheDisplayKeepsTheEnteredWindowAtTheSameLocalPosition() {
+        let start = CGPoint(x: 1512, y: 0), end = CGPoint(x: -1920, y: -150)
+        let entry = Camera(origin: CGPoint(x: 1600, y: 80), zoom: 1)
+        let window = CGRect(x: 1720, y: 140, width: 800, height: 500)
+        let dx = end.x - start.x, dy = end.y - start.y
+        let native = entry.global(viewOrigin: start).toScreen(window).offsetBy(dx: dx, dy: dy)
+        let shifted = entry.shifted(by: dx, dy)
+        XCTAssertEqual(shifted.global(viewOrigin: end).toWorld(native), window.offsetBy(dx: dx, dy: dy))
+        let overview = Camera(origin: entry.origin, zoom: 0.4)
+        XCTAssertEqual(overview.shifted(by: dx, dy).toScreen(window.offsetBy(dx: dx, dy: dy)), overview.toScreen(window))
+    }
+
     func testHomeCameraShowsTheDisplayAtOneToOne() {
         let o = CGPoint(x: -1920, y: 0)
         let home = Camera.home(viewOrigin: o)
