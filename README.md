@@ -84,7 +84,7 @@ files, which live on the canvas floor. Widgets sit next to your windows. The Doc
 - 🖼️ **Picture in Picture, for any window.** Right-click a window › Picture in Picture (⌃⌥P) and it flies into
   a corner as a small live tile, like a video does: a call, a timer, a build log. Click it to get it back full size.
 - 🎯 **Hold F3 to jump.** Hold the Mission Control key, point at a window and let go, and you're in it.
-- ✨ **Open Here….** Double-click empty canvas, type an app's name, hit ⏎, and its new window opens right
+- ✨ **Open Here…** Double-click empty canvas, type an app's name, hit ⏎, and its new window opens right
   on that spot.
 - ⌨️ **Move & Resize keys.** ⌃⌥ + arrows for halves, plus quarters, thirds, two-thirds, full screen and centre.
 - 💾 **Layouts.** ⌘S saves where everything is, ⌘1 – ⌘9 brings it back, reopening apps and documents that were
