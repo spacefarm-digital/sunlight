@@ -118,7 +118,17 @@ final class CanvasController {
     /// at all, on screen or not, with their app (`pid`) to ask.
     /// `home`: where the window was natively before `closeForApp` moved it off the screen, for it to go
     /// back to when its app shows it again (or Sunlight quits), so it never reopens off the screen.
-    private var closedByApp: [CGWindowID: (pid: pid_t, asked: CFTimeInterval, home: CGPoint?)] = [:]
+    /// `place`: where it was on the canvas, for a recreated proxy to go back there (`restoreClosedPlace`):
+    /// a window closed and reopened by its app kept its place, as one minimized and restored does.
+    private var closedByApp: [CGWindowID: (pid: pid_t, asked: CFTimeInterval, home: CGPoint?, place: CGRect)] = [:]
+    /// Places of windows whose `closedByApp` entry has already gone (the app named the window again, or
+    /// the window server let it go) but whose proxy has not been recreated yet: recreated proxies take
+    /// theirs from here, through `restoreClosedPlace`, which clears the entry.
+    private var closedPlaces: [CGWindowID: CGRect] = [:]
+    /// Windows recreated at their closed place (`restoreClosedPlace`): skipped by `placeNewWindows` and
+    /// `placeInFront`, which would otherwise place them as new arrivals. Cleared as a fresh proxy for
+    /// the window is registered: the mark is for that recreation.
+    private var restoredPlaces: Set<CGWindowID> = []
     private var askingClosed: Set<CGWindowID> = []
     /// When the app in front last had its windows on the canvas looked over for ones it closed
     /// (`sweepFrontApp`), and whether that look is still under way.
@@ -1336,12 +1346,16 @@ final class CanvasController {
             capturePass()
             stopSyncTimer()
             stopEnteredTimer()   // nothing to watch with the display off; back once it wakes
+            env?.watcher.stopObserving()   // nothing to hear: apps answer late or not at all with the display off, and a stale word then read as a closure
             ensureRefreshTimer()
             passTimer?.invalidate()
             passTimer = nil
         } else {
             startSyncTimer()
-            if activeProxy != nil, env != nil { startEnteredTimer() }
+            if let activeProxy, let env {
+                env.watcher.observe(pid: activeProxy.pid, window: activeProxy.ax?.element)   // tracking resumes as `enter` set it up
+                startEnteredTimer()
+            }
             if NSApp.isActive {
                 scheduleDiff()
             } else {
@@ -2197,6 +2211,9 @@ final class CanvasController {
         listing = true
         listingGeneration += 1
         let generation = listingGeneration
+        // The camera paired with this listing, read here on the main actor before the hop: a frame
+        // read against a camera taken after the hop, already moving, lands where the window never was.
+        let listingCamera = globalCamera
         WindowList.queue.async { [weak self] in
             let list = WindowList.onScreen()
             DispatchQueue.main.async {
@@ -2204,7 +2221,7 @@ final class CanvasController {
                     guard let self else { return }
                     self.listing = false
                     guard generation == self.listingGeneration else { return }
-                    self.reconcile(with: list)
+                    self.reconcile(with: list, camera: listingCamera)
                 }
             }
         }
@@ -2215,7 +2232,9 @@ final class CanvasController {
     private func listNow() {
         guard !configuringRenderer, !asleep, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
         listingGeneration += 1
-        reconcile(with: Watchdog.during("the window list (WindowList.onScreen)") { WindowList.queue.sync { WindowList.onScreen() } })
+        let listingCamera = globalCamera   // paired with the listing below, as in `runDiff`
+        reconcile(with: Watchdog.during("the window list (WindowList.onScreen)") { WindowList.queue.sync { WindowList.onScreen() } },
+                  camera: listingCamera)
     }
 
     /// The window server says a window appeared. On the live canvas it is listed at once, and then every frame
@@ -2281,12 +2300,14 @@ final class CanvasController {
     /// How long after the window server announces a window the canvas keeps looking for it every frame.
     static let arrivalWatch: CFTimeInterval = 0.4
 
-    private func reconcile(with list: [WindowInfo]) {
-        Watchdog.during("putting the listed windows on the canvas (reconcile)") { reconcileNow(with: list) }
+    /// `camera` is the one paired with `list` by its caller, read when the listing was taken: frames
+    /// in it are turned into canvas places through it, never through a camera read afterwards.
+    private func reconcile(with list: [WindowInfo], camera: Camera) {
+        Watchdog.during("putting the listed windows on the canvas (reconcile)") { reconcileNow(with: list, camera: camera) }
     }
 
-    private func reconcileNow(with list: [WindowInfo]) {
-        guard !configuringRenderer, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
+    private func reconcileNow(with list: [WindowInfo], camera: Camera) {
+        guard !configuringRenderer, !asleep, isUp, activeProxy == nil, !handingOff, addingWidgets == nil, !deskEditing else { return }
         // The last entered window survives going native-fullscreen, which puts it on another Space
         // and off this list — as long as it still exists at all.
         var keep = lastActiveProxy?.windowID
@@ -2355,7 +2376,7 @@ final class CanvasController {
         // Frames and titles come from here and nowhere else, so two sources never disagree by a
         // fraction of a point and re-anchor a proxy. What a frame may change is the owner's call
         // (`WindowSync.verdict`): only a window the user could have moved takes a position from here.
-        let snapshot = FrameSnapshot(list: list, camera: globalCamera)
+        let snapshot = FrameSnapshot(list: list, camera: camera)
         var moved: [String] = []
         for w in wanted {
             guard let p = proxies[w.id] else { continue }
@@ -2392,10 +2413,11 @@ final class CanvasController {
             for w in wanted.reversed() where proxies[w.id] == nil {
                 let widget = isWidget(w)
                 let p = register(WindowProxy(info: w, kind: widget ? .widget : .window,
-                                             camera: widget ? Camera() : globalCamera, scale: scale))
+                                             camera: widget ? Camera() : camera, scale: scale))
                 p.usesRealWindow = p.kind == .window
                 proxies[w.id] = p
                 view.add(p, arriving: arriving)
+                restoreClosedPlace(p)   // a window its app closed and reopened: back where it was on the canvas
                 if p.kind == .widget { resolveWidget(p) }
                 created.append(p)
             }
@@ -2404,7 +2426,8 @@ final class CanvasController {
             attachNewWindows(created, in: snapshot)
             let free = created.filter { $0.attachedTo == nil }
             if arriving { for p in created where p.attachedTo != nil { view.setArrival(of: p, context: WindowEffect.Context(attached: true)) } }
-            let placed = placeRemembered(free)
+            // Restored to their closed place above, this session's standing place: last run's does not overwrite it.
+            let placed = placeRemembered(free.filter { !restoredPlaces.contains($0.windowID) })
             if created.contains(where: { $0.kind == .widget }) { arrangeDesktop(animated: false) }
             noteStripArrivals(free, arriving: arriving)
             if arriving, !NSApp.isActive || activeProxy != nil { noteArrived(free) }
@@ -2465,10 +2488,11 @@ final class CanvasController {
     /// canvas current before going on (a layout restore).
     func syncNow() async {
         guard NSApp.isActive, activeProxy == nil, !handingOff, addingWidgets == nil else { return }
+        let listingCamera = globalCamera   // paired with the listing awaited below, as in `runDiff`
         let list = await withCheckedContinuation { (c: CheckedContinuation<[WindowInfo], Never>) in
             WindowList.queue.async { c.resume(returning: WindowList.onScreen()) }
         }
-        reconcile(with: list)
+        reconcile(with: list, camera: listingCamera)
         if !fullSyncRequested.isEmpty || syncing { await syncShareableContent() }
     }
 
@@ -2772,6 +2796,7 @@ final class CanvasController {
     }
 
     private func register(_ p: WindowProxy) -> WindowProxy {
+        restoredPlaces.remove(p.windowID)   // a fresh proxy: a mark in `restoredPlaces` is for the recreation that set it, set after this
         p.onCaptureEnded = { [weak self] in self?.scheduleCapturePass(after: 0.05) }
         p.onGeometryChanged = { [weak self] in self?.scheduleCapturePass() }
         p.usesRealWindow = renderer == .realWindows && p.kind == .window
@@ -2966,7 +2991,11 @@ final class CanvasController {
             let p = register(WindowProxy(info: w, camera: camera, scale: scale))
             proxies[windowID] = p
             view.add(p)
-            if !attachIfChild(p, native: w.bounds) { noteArrived([p]) }
+            if !attachIfChild(p, native: w.bounds) {
+                restoreClosedPlace(p)
+                if !restoredPlaces.contains(p.windowID) { claimRemembered(p) }
+                noteArrived([p])
+            }
             return p
         }
         for attempt in 0..<3 {
@@ -2979,6 +3008,8 @@ final class CanvasController {
                 let p = register(WindowProxy(window: w, camera: camera, scale: scale))
                 proxies[windowID] = p
                 view.add(p)
+                restoreClosedPlace(p)
+                if !restoredPlaces.contains(p.windowID) { claimRemembered(p) }
                 noteArrived([p])
                 return p
             }
@@ -3532,8 +3563,9 @@ final class CanvasController {
     }
 
     /// Windows that were on the canvas last run go back where they were as they show up: at launch, and at
-    /// login while apps reopen theirs. Only where they were; the real window's size is the truth. Only
-    /// proxies made behind the canvas: one made for a window in front (absorbed) has to stay under it.
+    /// login while apps reopen theirs. Only where they were; the real window's size is the truth. The
+    /// batch is proxies made behind the canvas; ones made for a window in front are offered singly
+    /// (`claimRemembered`), the entry theirs to claim without being placed under the window in front.
     private func placeRemembered(_ created: [WindowProxy]) -> Bool {
         rememberedClaimed = []
         guard !unclaimed.isEmpty, !created.isEmpty, restoring == nil else { return false }
@@ -3544,17 +3576,49 @@ final class CanvasController {
         let pairs = Layout.match(unclaimed, created)
         guard !pairs.isEmpty else { return false }
         for (i, p) in pairs {
-            p.place(at: unclaimed[i].frame.origin)
-            p.layout(zoom: view.camera.zoom)
-            applyPolarity(of: unclaimed[i], to: p)
-            applyPip(of: unclaimed[i], to: p)
-            if let g = unclaimed[i].group { view.adopt(group: g, for: p, remap: &rememberedGroups) }
+            applyRemembered(unclaimed[i], to: p, at: unclaimed[i].frame.origin)
         }
         let claimed = Set(pairs.map(\.entry))
         rememberedClaimed = Set(pairs.map(\.proxy.windowID))
         unclaimed = unclaimed.indices.filter { !claimed.contains($0) }.map { unclaimed[$0] }
         Log.note("Layout: \(pairs.count) back where they were last run, \(unclaimed.count) still to come")
         return true
+    }
+
+    /// One proxy (`ensureProxy`, `takeInFront`: windows made in front, which `placeRemembered` never
+    /// sees) offered to the remembered canvas, claiming its entry as `placeRemembered` does — but
+    /// without resetting `rememberedClaimed`, kept as the claims stand, and through `NewWindowSpot.free`
+    /// when its remembered place is taken, there being no returning-window pass for it later. A
+    /// successful claim re-arms `rememberedUntil`: a slow login-time relaunch must not expire
+    /// mid-startup with windows still to come.
+    @discardableResult
+    private func claimRemembered(_ p: WindowProxy) -> Bool {
+        guard !unclaimed.isEmpty, restoring == nil else { return false }
+        guard Date() < rememberedUntil else {
+            unclaimed = []
+            return false
+        }
+        guard let (i, _) = Layout.match(unclaimed, [p]).first else { return false }
+        let entry = unclaimed[i]
+        let wanted = CGRect(origin: entry.frame.origin, size: p.worldRect.size)
+        let others = (view.proxies.filter { $0.standsAlone && $0 !== p } + Array(away.values)).map(\.worldRect)
+        let spot = NewWindowSpot.free(wanted, avoiding: others,
+                                      gap: Tidy.Spacing.normal.points(gap: Settings.tileGap))
+        applyRemembered(entry, to: p, at: spot.origin)
+        unclaimed.remove(at: i)
+        rememberedClaimed.insert(p.windowID)
+        desk?.rearmRemembered()
+        Log.note("Layout: \(p.appName) — \(p.title) back where it was last run, \(unclaimed.count) still to come")
+        return true
+    }
+
+    /// A remembered entry put on its proxy: its place, its pole, its tile and its group.
+    private func applyRemembered(_ entry: Layout.Entry, to p: WindowProxy, at origin: CGPoint) {
+        p.place(at: origin)
+        p.layout(zoom: view.camera.zoom)
+        applyPolarity(of: entry, to: p)
+        applyPip(of: entry, to: p)
+        if let g = entry.group { view.adopt(group: g, for: p, remap: &rememberedGroups) }
     }
 
     /// Windows that just opened with the canvas in front go to the middle of the view, or beside the
@@ -3568,9 +3632,9 @@ final class CanvasController {
         guard arriving, restoring == nil, !Settings.stripMode else { return }
         var targets: [CGWindowID: CGPoint] = [:]
         for p in created { targets[p.windowID] = openHereSpot(for: p) }
-        let arrivals = created.filter { $0.kind == .window && (!rememberedClaimed.contains($0.windowID) || targets[$0.windowID] != nil) }
+        let arrivals = created.filter { $0.kind == .window && !restoredPlaces.contains($0.windowID) && (!rememberedClaimed.contains($0.windowID) || targets[$0.windowID] != nil) }
         let returning = !Settings.magnetism ? [] : created.filter {
-            $0.kind == .window && rememberedClaimed.contains($0.windowID) && targets[$0.windowID] == nil
+            $0.kind == .window && !restoredPlaces.contains($0.windowID) && rememberedClaimed.contains($0.windowID) && targets[$0.windowID] == nil
                 && !view.grouping.isGrouped($0.windowID)
         }
         guard !arrivals.isEmpty || !returning.isEmpty else { return }
@@ -6102,6 +6166,9 @@ final class CanvasController {
     private func placeInFront(_ p: WindowProxy, real: CGRect, near: WindowProxy?) -> Bool {
         // On its way there already (its app focusing it meanwhile): the canvas enters it.
         if heldKeys?.windowID == p.windowID { return true }
+        // Recreated at its closed place (`restoreClosedPlace`): there it stays, not placed as a new
+        // arrival. The arrival is left untaken: this recreation is done placing it.
+        guard !restoredPlaces.contains(p.windowID) else { return false }
         // Not while the canvas presents the live windows: their native frames aren't where they're drawn.
         // The arrival is taken last: a placement put off for a moment (a handoff ending) is still to come.
         guard Settings.magnetism, !Settings.stripMode, p.standsAlone, restoring == nil,
@@ -6275,6 +6342,8 @@ final class CanvasController {
             liftIfFront(id)   // a sheet or prompt of the entered app shows at once, over it
             return
         }
+        restoreClosedPlace(p)
+        if !restoredPlaces.contains(p.windowID) { claimRemembered(p) }
         noteArrived([p])
         Log.note("New window: \(id) (\(p.appName)) taken in as it was announced\(hidden != nil ? ", hidden since" : "")")
         if placeInFront(p, real: w.bounds, near: near) {
@@ -7066,7 +7135,9 @@ final class CanvasController {
         var real = listedReal
         // Closed by its app and now in front again, named by it: reopened (Music's window, from the Dock),
         // and back where it was if the canvas had moved it off the screen.
+        var closedPlace: CGRect?
         if let entry = closedByApp.removeValue(forKey: id) {
+            closedPlace = entry.place
             Log.note("Closed: window \(id) is in front again, named by its app — taken back")
             if let home = entry.home, bringHome(id, home) { real.origin = home }
         }
@@ -7075,6 +7146,9 @@ final class CanvasController {
             other.absorb(window: ax, read: AXReading(id: id, frame: real, fullScreen: false))
             return
         }
+        // Its canvas place, for the proxy recreated below (`restoreClosedPlace` in `ensureProxy`):
+        // stashed only once it is this canvas's window, so the place lands where the proxy is made.
+        if let closedPlace { closedPlaces[id] = closedPlace }
         if let p = proxyReturning(id) { return absorbKnown(p, ax: ax, real: real) }
         stepDownForForeignApp()
         // A window we've never seen, opened from inside a window (from the canvas it would have been
@@ -7267,8 +7341,9 @@ final class CanvasController {
     /// names but the window server still has on screen (Music hides its last window that way) is closed
     /// all the same (`closeForApp`): otherwise its proxy stays on the canvas and in ⌘Tab for good.
     func enteredWindowDestroyed(pid: pid_t) {
+        guard !asleep else { return }   // with the display off, a destroyed word is likelier the sleep than a closure: nothing is decided until wake
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self, let entered = self.activeProxy, entered.pid == pid, !NSApp.isActive else { return }
+            guard let self, !self.asleep, let entered = self.activeProxy, entered.pid == pid, !NSApp.isActive else { return }
             let id = entered.windowID
             AXQueue.interactive.async { [weak self] in
                 let focused = AXWindow.focusedWindow(pid: pid)
@@ -7290,14 +7365,14 @@ final class CanvasController {
     /// The entered window's app still named it, or didn't answer, a moment after it was destroyed: asked
     /// again a few times over the next seconds, as an app can take a beat to drop it from its list.
     private func confirmClosed(_ id: CGWindowID, pid: pid_t, attempt: Int) {
-        guard attempt <= 4 else { return }
+        guard !asleep, attempt <= 4 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 * Double(attempt)) { [weak self] in
             MainActor.assumeIsolated { self?.askClosed(id, pid: pid, attempt: attempt) }
         }
     }
 
     private func askClosed(_ id: CGWindowID, pid: pid_t, attempt: Int) {
-        guard closedByApp[id] == nil, let p = proxies[id], p.pid == pid, WindowList.exists(id) else { return }
+        guard !asleep, closedByApp[id] == nil, let p = proxies[id], p.pid == pid, WindowList.exists(id) else { return }
         AXQueue.background.async { [weak self] in
             let named = AXWindow.names(windowID: id, pid: pid)
             DispatchQueue.main.async {
@@ -7315,7 +7390,7 @@ final class CanvasController {
     /// first, natively, so that once the canvas lets go of it nothing of it shows over the desktop.
     private func closeForApp(_ p: WindowProxy) {
         let id = p.windowID
-        guard closedByApp[id] == nil, WindowList.exists(id) else { return }
+        guard !asleep, closedByApp[id] == nil, WindowList.exists(id) else { return }
         if lastActiveProxy === p, askedKept == id { askedKept = nil }
         let listed = WindowList.onScreen(id)
         var parked = listed == nil ? ", already off the screen" : ""
@@ -7327,7 +7402,7 @@ final class CanvasController {
                 parked = ", moved off the screen from \(listed.bounds.origin)"
             }
         }
-        closedByApp[id] = (p.pid, CACurrentMediaTime(), home)
+        closedByApp[id] = (p.pid, CACurrentMediaTime(), home, p.worldRect)
         Log.note("Closed: \(p.appName) — \(p.title) (window \(id)) is no longer one of its app's windows, though the window server still has it — off the canvas\(parked)")
         scheduleDiff()
     }
@@ -7339,6 +7414,30 @@ final class CanvasController {
               LiveWindowsConnection.command(LiveWindowsWire.move(id, x: Int32(home.x.rounded()), y: Int32(home.y.rounded()))) else { return false }
         Log.note("Closed: window \(id) back on the screen natively at \(home)")
         return true
+    }
+
+    /// A window its app closed and shows again, recreated (`reconcile`, `ensureProxy`, `takeInFront`):
+    /// back where it was on the canvas, as a minimized window restored is. The place is the entry's
+    /// (`closedByApp`) or the handoff from its removal (`closedPlaces`), at the proxy's own size: kept
+    /// if still free, else the free spot nearest it (`NewWindowSpot.free`, as `placeNewWindows`'s
+    /// returning windows). The window is marked in `restoredPlaces`, skipped by the new-arrival
+    /// placements, and its stored place cleared. `bringHome` has already put the real window back at
+    /// its native origin, as before.
+    private func restoreClosedPlace(_ p: WindowProxy) {
+        guard let place = closedPlaces[p.windowID] ?? closedByApp[p.windowID]?.place else { return }
+        let wanted = CGRect(origin: place.origin, size: p.worldRect.size)
+        let others = (view.proxies.filter { $0.standsAlone && $0 !== p } + Array(away.values)).map(\.worldRect)
+        let spot = NewWindowSpot.free(wanted, avoiding: others,
+                                      gap: Tidy.Spacing.normal.points(gap: Settings.tileGap))
+        if spot.origin != place.origin {
+            Log.note("Closed: \(p.appName) — \(p.title)'s place is taken, \(place.origin) → \(spot.origin)")
+        }
+        p.place(at: spot.origin)
+        p.layout(zoom: view.camera.zoom)
+        restoredPlaces.insert(p.windowID)
+        closedPlaces[p.windowID] = nil
+        closedByApp[p.windowID] = nil
+        rememberSoon()
     }
 
     /// The app in front, looked over every `frontSweepInterval` for windows on the canvas it has closed
@@ -7375,7 +7474,7 @@ final class CanvasController {
     /// look at, or a look is already under way.
     @discardableResult
     private func sweep(_ front: pid_t) -> Bool {
-        guard !frontSweeping else { return false }
+        guard !asleep, !frontSweeping else { return false }
         let handles = proxies.values.filter { $0.pid == front && $0.kind == .window && closedByApp[$0.windowID] == nil }
             .compactMap { p in p.ax.map { (id: p.windowID, ax: $0) } }
         guard !handles.isEmpty else { return false }
@@ -7414,12 +7513,13 @@ final class CanvasController {
         let now = CACurrentMediaTime()
         for (id, entry) in closedByApp {
             guard list.contains(where: { $0.id == id }) || WindowList.exists(id) else {
+                closedPlaces[id] = entry.place   // forgotten as closed, but its canvas place stands for a proxy recreated for it
                 closedByApp[id] = nil
                 continue
             }
             guard now - entry.asked >= CanvasController.closedRecheck, askingClosed.insert(id).inserted else { continue }
             let pid = entry.pid
-            closedByApp[id] = (pid, now, entry.home)
+            closedByApp[id] = (pid, now, entry.home, entry.place)
             AXQueue.background.async { [weak self] in
                 let named = AXWindow.names(windowID: id, pid: pid)
                 DispatchQueue.main.async {
@@ -7427,6 +7527,7 @@ final class CanvasController {
                         guard let self else { return }
                         self.askingClosed.remove(id)
                         guard named == true, let entry = self.closedByApp.removeValue(forKey: id) else { return }
+                        self.closedPlaces[id] = entry.place   // for the proxy the next listing recreates
                         Log.note("Closed: window \(id) is one of its app's windows again — back on the canvas")
                         self.bringHome(id, entry.home)
                         self.scheduleDiff()
@@ -7466,7 +7567,7 @@ final class CanvasController {
     /// sheet sends these while it is busy, and answers late. The notices keep their order (one queue),
     /// and the frame is the window server's at the moment the answer is back.
     func windowMoved(pid: pid_t, element: AXUIElement) {
-        guard let entered = activeProxy, pid == entered.pid, !NSApp.isActive, !handingOff else { return }
+        guard !asleep, let entered = activeProxy, pid == entered.pid, !NSApp.isActive, !handingOff else { return }
         let ax = AXWindow(element: element, pid: pid)
         AXQueue.interactive.async { [weak self] in
             guard let id = ax.windowID else { return }
@@ -7477,7 +7578,7 @@ final class CanvasController {
     }
 
     private func windowMoved(pid: pid_t, id: CGWindowID) {
-        guard let entered = activeProxy, pid == entered.pid, !NSApp.isActive, !handingOff,
+        guard !asleep, let entered = activeProxy, pid == entered.pid, !NSApp.isActive, !handingOff,
               let p = proxies[id], p.kind == .window,
               let w = WindowList.onScreen(id), FrameSnapshot.hasSize(w.bounds), !w.bounds.isClose(to: p.lastRealFrame) else { return }
         // Onto another display: the return read moves it to that display's canvas; nothing to do here.

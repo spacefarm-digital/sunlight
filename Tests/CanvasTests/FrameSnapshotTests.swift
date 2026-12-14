@@ -38,6 +38,19 @@ final class FrameSnapshotTests: XCTestCase {
         XCTAssertTrue(FrameSnapshot.hasSize(CGRect(x: 1, y: 1, width: 1, height: 1)))
     }
 
+    func testAListingReadAtOneCameraAppliedAfterTheCameraMovesDoesNotDrift() {
+        // The listing and its camera are read together (`runDiff` captures the camera before the hop
+        // to the listing queue); applied afterwards, through that camera, a frame lands where it was
+        // read. Read through the camera by then — already moved — it lands somewhere it never was.
+        let list = [info(7, CGRect(x: 100, y: 100, width: 300, height: 200))]
+        let readAt = Camera(origin: CGPoint(x: 1000, y: 500), zoom: 1)
+        let movedTo = Camera(origin: CGPoint(x: 2000, y: 1500), zoom: 0.5)
+        let paired = FrameSnapshot(list: list, camera: readAt)
+        XCTAssertEqual(paired.worldOrigin(of: 7), CGPoint(x: 1100, y: 600))
+        let drifted = FrameSnapshot(list: list, camera: movedTo)
+        XCTAssertNotEqual(drifted.worldOrigin(of: 7), paired.worldOrigin(of: 7))
+    }
+
     func testTheFrontEntryWinsADuplicate() {
         let snapshot = FrameSnapshot(list: [info(7, CGRect(x: 1, y: 1, width: 10, height: 10)), info(7, CGRect(x: 2, y: 2, width: 10, height: 10))], camera: Camera())
         XCTAssertEqual(snapshot[7]?.origin, CGPoint(x: 1, y: 1))
