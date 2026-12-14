@@ -128,15 +128,16 @@ struct CameraPath {
 }
 
 /// The spring a flight runs on: the switcher's walk and the way into a window. The same move it always
-/// was (`Spring`), a little quicker and with less bounce: the tempo 0.36 s for 0.45, the damping 0.78
-/// for 0.72, so it goes 2 % past the window where it went 4 %, and is at rest (where the real window
-/// can take over) after half a second where it took 0.6.
+/// was (`Spring`), quicker and with less bounce: the tempo 0.20 s for 0.45, the damping 0.78 for 0.72,
+/// so it goes 2 % past the window where it went 4 %. At rest is generous — 2 % of the path, 0.15
+/// path-lengths a second — so the seam fires on the spring's tail (a snap of at most that 2 % to the
+/// target where the real window takes over) instead of waiting out sub-pixel settling.
 enum FlightSpring {
-    static let response: CGFloat = 0.36
+    static let response: CGFloat = 0.20
     static let damping: CGFloat = 0.78
     /// How near the target (in path lengths) and how slow (path lengths a second) counts as there.
-    static let restOffset: CGFloat = 0.002
-    static let restSpeed: CGFloat = 0.02
+    static let restOffset: CGFloat = 0.02
+    static let restSpeed: CGFloat = 0.15
 
     /// The spring to fly on, with the tempo and damping tried from the defaults (0 or absent: the
     /// spring's own), kept to what still reads as this move.

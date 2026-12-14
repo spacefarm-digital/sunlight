@@ -33,10 +33,12 @@ final class CameraTests: XCTestCase {
     }
 
     func testTheFlightIsALittleQuickerAndBouncesLessThanItDid() {
+        // At rest is generous now (2 % of the path): `before` is measured by the same ruler, so it
+        // reads 0.49 s where the strict one read 0.6, and the flight's tail fires the seam at 0.15 s.
         let before = settle(Spring(x0: -1, v0: 0, response: 0.45, damping: 0.72))
         let now = settle(FlightSpring.spring(from: 0))
-        XCTAssertEqual(before.time, 0.6, accuracy: 0.05)
-        XCTAssertEqual(now.time, 0.5, accuracy: 0.05)
+        XCTAssertEqual(before.time, 0.49, accuracy: 0.05)
+        XCTAssertEqual(now.time, 0.15, accuracy: 0.05)
         XCTAssertEqual(before.overshoot, 0.04, accuracy: 0.005)
         XCTAssertEqual(now.overshoot, 0.02, accuracy: 0.005)
         // Still the same move: it does go past and come back.
