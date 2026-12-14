@@ -8263,20 +8263,27 @@ final class CanvasController {
         guard p.kind == .window, target !== self, !handingOff, restoring == nil, addingWidgets == nil,
               proxies[p.windowID] === p else { return }
         Log.note("Displays: \(p.appName) — \(p.title) to \(target.display.name)")
-        if p.pip != nil { endPip(p) }   // a tile is this screen's
         // A leased window goes back first: its transform places it in screen points, and a window moved
         // under it would be put back where it was when the lease let go of it.
         if realWindowsPresented { suspendRealWindows(keepingLook: true) }
         let id = p.windowID, pid = p.pid, approx = p.lastRealFrame, known = p.ax
         let point = CanvasController.centred(p.lastRealFrame.size, in: target.display.visible)
-        desk?.move(id, from: self, to: target, listing: false)
-        AXQueue.interactive.async { [weak self, weak target] in
+        AXQueue.interactive.async { [weak self, weak target, weak p] in
             let ax = known ?? AXWindow.find(windowID: id, pid: pid, approximateFrame: approx)
-            if ax?.setPosition(point) != true { Log.note("Displays: window \(id) didn't move (Accessibility granted?)") }
+            // An app can accept the request but leave its window on the old screen.
+            let frame = ax?.setPosition(point) == true ? (ax?.frame ?? WindowList.onScreen(id)?.bounds) : nil
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    target?.scheduleDiff()
-                    self?.scheduleDiff()
+                    guard let self else { return }
+                    defer { self.scheduleDiff() }   // resume the live canvas even on refusal
+                    guard let desk = self.desk, let p, self.proxies[id] === p,
+                          let target, desk.canvases.contains(where: { $0 === target }) else { return }
+                    guard target.display.receivedMove(frame: frame, among: desk.canvases.map(\.display)) else {
+                        Log.note("Displays: window \(id) didn't reach \(target.display.name)")
+                        return
+                    }
+                    if p.pip != nil { self.endPip(p) }
+                    desk.move(id, from: self, to: target)
                 }
             }
         }
