@@ -184,6 +184,9 @@ final class CanvasController {
     /// (`flightShadow`), so the window server's switch as the window becomes key changes nothing, and
     /// the seam shows no shadow blink (see `LiveWindowsWire.ShadowLook`).
     private var shadowFlight: (id: CGWindowID, start: CFTimeInterval, duration: CFTimeInterval)?
+    /// The last shadow request sent for `shadowFlight`, and when: the flight's easing is sent at
+    /// most every `FlightShadowThrottle.interval`, not on every frame (`throttledFlightShadow`).
+    private var flightShadowSent: (id: CGWindowID, start: CFTimeInterval, at: CFTimeInterval, data: Data)?
     /// `show()` is easing the entered window's active look back before it activates; the window gets its
     /// standard looks again once the canvas is in front.
     private var showing = false
@@ -1202,7 +1205,7 @@ final class CanvasController {
                 near.append(window)
             }
         }
-        let shadow = flightShadow
+        let shadow = throttledFlightShadow()
         // Full: the whole set, level and stacking asserted. A frame is full when the set or its order
         // changed (a window arrived or left), on the first frame of a presentation, and when asked
         // (`fullFrameNeeded`). Otherwise partial: only the windows near the view, and one just parked.
@@ -1276,7 +1279,7 @@ final class CanvasController {
     /// How often the window server's list is read without an event asking for it: moves and title
     /// changes wait this long at most. New windows and windows leaving the Space come as events
     /// (`WindowServerEvents`) and list at once.
-    nonisolated static let listingInterval: TimeInterval = 3
+    nonisolated static let listingInterval: TimeInterval = 1
 
     /// A listing every `listingInterval` (cheap), a full ScreenCaptureKit enumeration every 30 s to
     /// freshen the handles and retry windows it didn't return. Both in the common modes, so a menu or
@@ -1362,6 +1365,9 @@ final class CanvasController {
         // by itself, and doesn't pass here.
         if renderer == .realWindows, !NSApp.isActive, let p = activeProxy {
             guard !showing else { return }
+            // A window whose shadow the add-on declined has no eased look to put back: the ease
+            // below would wait out its frames (one per display tick) for requests nobody takes.
+            if realWindows.isShadowDeclined(p.windowID) { showNow(); return }
             showing = true
             shadowEasedBack = p.windowID
             let steps = 5
@@ -2351,6 +2357,9 @@ final class CanvasController {
         reviewAway()
         mru.removeAll { !wantedIDs.contains($0) && $0 != keep && away[$0] == nil && !(desk?.isElsewhere($0, than: self) ?? false) }
         unstreamable = unstreamable.filter { wantedIDs.contains($0.key) }
+        // Windows the canvas no longer knows are closed: their declined shadows are forgotten with
+        // them, lest a future window the server numbers alike be skipped for a stranger's decline.
+        realWindows.pruneShadowDeclined(keeping: wantedIDs.union(proxies.keys).union(away.keys))
 
         // Frames and titles come from here and nowhere else, so two sources never disagree by a
         // fraction of a point and re-anchor a proxy. What a frame may change is the owner's call
@@ -5431,6 +5440,27 @@ final class CanvasController {
         guard let f = shadowFlight, handoffTarget?.windowID == f.id else { return nil }
         let t = Float(min(1, max(0, (CACurrentMediaTime() - f.start) / f.duration)))
         return LiveWindowsWire.shadow(f.id, inactiveWeight: t * t * (3 - 2 * t), activeWeight: 1)
+    }
+
+    /// `flightShadow`, throttled (`FlightShadowThrottle`): mid-flight the last request sent stands
+    /// until the next is due, so the frames between carry frames only; the first and the settled
+    /// last request always go, so the easing starts and ends where it did.
+    private func throttledFlightShadow() -> Data? {
+        guard let f = shadowFlight, let fresh = flightShadow else {
+            flightShadowSent = nil
+            return nil
+        }
+        let now = CACurrentMediaTime()
+        let progress = min(1, max(0, (now - f.start) / f.duration))
+        if let sent = flightShadowSent, sent.id == f.id, sent.start == f.start {
+            guard let due = FlightShadowThrottle.dataToSend(now: now, lastSentAt: sent.at, progress: progress, fresh: fresh) else {
+                return nil
+            }
+            flightShadowSent = (f.id, f.start, now, due)
+            return due
+        }
+        flightShadowSent = (f.id, f.start, now, fresh)
+        return fresh
     }
 
     /// The window's standard pair of looks again, once the other look is the one shown: after the

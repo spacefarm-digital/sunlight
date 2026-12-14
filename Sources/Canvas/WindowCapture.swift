@@ -405,10 +405,11 @@ enum OneShotCapture {
     }
 }
 
-/// A rolling per-method average of one-shot capture latency, logged about every two seconds while
-/// refreshes happen. It's the readout for comparing the two capture paths in real use: flip the method
-/// from the menu and watch the figures move. Thread-safe — calls arrive from both the SkyLight queue and
-/// ScreenCaptureKit's own completion queue.
+/// A per-method average of one-shot capture latency over the last logging interval, logged about
+/// every two seconds while refreshes happen and reset as it's logged, so the figures describe the
+/// recent interval rather than the lifetime of the process. It's the readout for comparing the two
+/// capture paths in real use: flip the method from the menu and watch the figures move. Thread-safe
+/// — calls arrive from both the SkyLight queue and ScreenCaptureKit's own completion queue.
 enum CaptureMetrics {
     private struct Accumulator {
         var total = 0.0
@@ -427,7 +428,7 @@ enum CaptureMetrics {
         let now = DispatchTime.now()
         let dueToLog = Double(now.uptimeNanoseconds &- lastLog.uptimeNanoseconds) / 1_000_000_000 >= 2
         let snapshot = dueToLog ? accumulators : [:]
-        if dueToLog { lastLog = now }
+        if dueToLog { accumulators = [:]; lastLog = now }
         lock.unlock()
 
         guard dueToLog else { return }
