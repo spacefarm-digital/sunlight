@@ -867,6 +867,21 @@ private final class SettingsTabController: NSTabViewController {
     /// Each pane's content height, as its form last measured it.
     private var heights: [Tab: CGFloat] = [:]
 
+    // Fitting the window to the pane is a feedback loop: the resize changes what the pane measures.
+    // On macOS 26 the form's top inset (the toolbar's scroll edge) comes and goes with the window's
+    // height, so the General pane measured 459 + 83 at one size and 459 + 0 at the other, and a fit that
+    // followed every measurement flipped between the two for good; done with a blocking animation from
+    // inside SwiftUI's update, that held the main thread and with it the whole canvas. So:
+    // - a measurement only records; the window is fitted once, on the next turn of the run loop;
+    // - the resize animates without blocking, and no fit starts while one is under way: the latest
+    //   measurement gets its fit when it ends;
+    // - a target the window left moments ago is a flip: the window keeps the larger of the two.
+    private var fitPending = false
+    private var resizing = false
+    /// The content heights the window left, and when: a fit back to one of them soon after is a flip.
+    private var leftHeights: [(height: CGFloat, at: CFTimeInterval)] = []
+    private static let flipWindow: CFTimeInterval = 1.5
+
     init(model: SettingsModel) {
         self.model = model
         super.init(nibName: nil, bundle: nil)
@@ -889,6 +904,7 @@ private final class SettingsTabController: NSTabViewController {
         guard let tabViewItem, let id = tabViewItem.identifier as? String else { return }
         Settings.settingsPane = id
         view.window?.title = tabViewItem.label
+        leftHeights = []   // another pane: its heights are its own, not a flip of the last one's
         fitWindow()
     }
 
@@ -916,12 +932,20 @@ private final class SettingsTabController: NSTabViewController {
         return item
     }
 
-    /// A pane's form measured its content: the window grows or shrinks to fit it if it's showing.
+    /// A pane's form measured its content: the window grows or shrinks to fit it if it's showing, on the
+    /// next turn of the run loop. Called from inside SwiftUI's update, which runs every action it has
+    /// queued before it returns: a resize from here would queue the next measurement into the same loop.
     private func measured(_ height: CGFloat, for tab: Tab) {
         guard height > 0, abs((heights[tab] ?? 0) - height) >= 1 else { return }
         heights[tab] = height
         tabViewItems.first { $0.identifier as? String == tab.rawValue }?.viewController?.preferredContentSize = size(for: tab)
-        if selectedTab == tab { fitWindow() }
+        guard selectedTab == tab, !fitPending else { return }
+        fitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            fitPending = false
+            fitWindow()
+        }
     }
 
     private var selectedTab: Tab? {
@@ -939,15 +963,38 @@ private final class SettingsTabController: NSTabViewController {
         return NSSize(width: defaults.width, height: fitted.rounded())
     }
 
-    /// The window to the selected pane's height, its top edge staying put as the bottom moves.
+    /// The window to the selected pane's height, its top edge staying put as the bottom moves. While a
+    /// resize is under way this waits for it: its end fits again, to the latest measurement.
     private func fitWindow() {
-        guard isViewLoaded, let window = view.window, let tab = selectedTab else { return }
-        let size = size(for: tab)
+        guard !resizing, isViewLoaded, let window = view.window, let tab = selectedTab else { return }
+        var size = size(for: tab)
         let content = window.contentRect(forFrameRect: window.frame)
+        let now = CACurrentMediaTime()
+        leftHeights.removeAll { now - $0.at > Self.flipWindow }
+        if size.height < content.height, leftHeights.contains(where: { abs($0.height - size.height) < 1 }) {
+            // Back down to a height it just grew from: the measurement follows the window. Stay larger,
+            // where none of the pane is cut off.
+            Log.note("Settings: \(tab.rawValue) measures \(Int(size.height)) at \(Int(content.height)) pt and more when smaller; keeping \(Int(content.height))")
+            size.height = content.height
+        }
         guard abs(content.height - size.height) >= 1 else { return }
+        leftHeights.append((content.height, now))
         var frame = window.frameRect(forContentRect: NSRect(origin: content.origin, size: size))
         frame.origin.y = window.frame.maxY - frame.height
-        window.setFrame(frame, display: true, animate: window.isVisible)
+        guard window.isVisible else { return window.setFrame(frame, display: false) }
+        // The animator proxy runs the resize alongside the run loop; `setFrame(_:display:animate:)` would
+        // run it in a nested one, here and in whatever the resize's layout calls back into.
+        resizing = true
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = window.animationResizeTime(frame)
+            window.animator().setFrame(frame, display: true)
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.resizing = false
+                self.fitWindow()
+            }
+        })
     }
 }
 
