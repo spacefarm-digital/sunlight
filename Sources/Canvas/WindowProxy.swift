@@ -152,6 +152,12 @@ final class WindowProxy {
     /// (`placedNatively`, `movedByUser`) or a size it asked for (`resized`, `noteResize`).
     private(set) var lastRealFrame: CGRect
     var ax: AXWindow?
+    /// The frame Accessibility reported for this window, fetched off the main thread the first time
+    /// its unscaled frame was needed there (`CanvasController.unscaledFrame`): what a sheet is
+    /// measured against when the listed and kept frames are both drawn scaled. Main-thread only.
+    var cachedAXFrame: CGRect?
+    /// Whether that fetch is in flight, so a listing doesn't queue one per pass.
+    var axFrameFetchInFlight = false
     /// The widget in Notification Center's Accessibility tree; nil for a window, or without Accessibility.
     var widget: AXWidget?
     /// How far the content sits inside the captured window: zero for a window, the transparent margin

@@ -71,7 +71,8 @@ enum WindowSync {
         case listed
         /// The frame the canvas keeps for it, which a listing through the transforms never changes.
         case kept
-        /// Its app, through Accessibility: a round trip, on the main thread.
+        /// Its app, through Accessibility: a round trip, fetched off the main thread and cached
+        /// (`CanvasController.fetchAXFrame`).
         case accessibility
     }
 
