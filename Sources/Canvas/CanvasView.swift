@@ -33,13 +33,24 @@ final class CanvasView: NSView {
 
     /// A double-click or ⏎: bring the window to the middle of the screen and enter it.
     var onHandoff: ((WindowProxy) -> Void)?
+    /// A click configured to enter in the middle (`Settings.singleClickBehavior`): held on the canvas
+    /// for at least the double-click interval, so a second click can still redirect the way in.
+    /// `double`: this is the second click of a double-click, whose way in is not held.
+    var onCenteredClick: ((_ proxy: WindowProxy, _ double: Bool) -> Void)?
     /// Zoomed in or out, a click on a window that didn't become a drag: enter it at 1:1 around the clicked
     /// spot (`at`: where it was pressed, view coordinates; `offset`: where in the window, world units).
-    var onClickEnter: ((_ proxy: WindowProxy, _ at: CGPoint, _ offset: CGPoint) -> Void)?
-    /// The window a click just started entering in place: a second click on its way in (a double-click)
-    /// brings it to the middle instead. The way in lasts at least the double-click interval
-    /// (`CanvasController.handoff`), so the canvas is still here to take that click.
-    private weak var clickEntering: WindowProxy?
+    /// `double`: the second click of a double-click, re-aiming a centered way in at the first click's spot.
+    var onClickEnter: ((_ proxy: WindowProxy, _ at: CGPoint, _ offset: CGPoint, _ double: Bool) -> Void)?
+    /// The window a click just started entering, and where that click landed: a second click on its
+    /// way in (a double-click) does the other of the two (`performWindowClick`). The way in lasts at
+    /// least the double-click interval (`CanvasController.handoff`), so the canvas is still here to
+    /// take that click, and the first click's spot is still the one to enter around.
+    private struct ClickEntering {
+        weak var proxy: WindowProxy?
+        let point: CGPoint
+        let offset: CGPoint
+    }
+    private var clickEntering: ClickEntering?
     /// A press on a window at 1:1: enter it where it is and pass the press on to the real window, so it's
     /// used straight away, as on the desktop. `press` is the mouse-down.
     var onUse: ((_ proxy: WindowProxy, _ around: CGPoint, _ press: NSEvent) -> Void)?
@@ -2283,7 +2294,9 @@ final class CanvasView: NSView {
     var scaledWindowsInUse: Bool { Settings.useScaledWindows && showsRealWindows }
 
     /// A click's way in began outside the view (through the press tap): a second click re-aims it.
-    func noteClickEntering(_ p: WindowProxy) { clickEntering = p }
+    func noteClickEntering(_ p: WindowProxy, at point: CGPoint, offset: CGPoint) {
+        clickEntering = ClickEntering(proxy: p, point: point, offset: offset)
+    }
 
     /// The title strip a window keeps for the canvas (drag to move it, its controls): its title bar,
     /// in its own points, and never less than `passThroughGrip` on screen however far out the zoom.
@@ -2545,6 +2558,18 @@ final class CanvasView: NSView {
         onOpenHere?(point)
     }
 
+    /// A click on a window, single or the second of a double-click: `Settings.singleClickBehavior`
+    /// picks what the single click does, and the double-click does the other. The way in is held
+    /// only before a possible second click, never after it (`double`).
+    private func performWindowClick(_ proxy: WindowProxy, at point: CGPoint, offset: CGPoint, double: Bool) {
+        let center = (Settings.singleClickBehavior == .centerWindow) != double
+        if center {
+            onCenteredClick?(proxy, double)
+        } else {
+            onClickEnter?(proxy, point, offset, double)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         // ⌃-click is a right-click.
         if event.modifierFlags.contains(.control), let menu = menu(for: event) {
@@ -2558,13 +2583,14 @@ final class CanvasView: NSView {
         cancelAnimation()
         settleMagnet(now: true)   // the last drag's pushed windows go straight to their places
         floorPress = nil
-        // The second click of a double-click, the first one's way in just stopped above: the same window,
-        // to the middle now, from wherever the camera got to.
+        // The second click of a double-click, the first one's way in just stopped above: the same
+        // window, doing the other click's move now, around the first click's spot, from wherever
+        // the camera got to.
         let entering = clickEntering
         clickEntering = nil
-        if event.clickCount >= 2, let p = entering {
+        if event.clickCount >= 2, let entered = entering, let p = entered.proxy {
             dragging = nil
-            onHandoff?(p)
+            performWindowClick(p, at: entered.point, offset: entered.offset, double: true)
             return
         }
         let ground = floorHit(at: worldPoint)
@@ -2647,11 +2673,14 @@ final class CanvasView: NSView {
                 onUse?(p, screenPoint, event)
                 return
             }
-            // Zoomed in or out, a double-click brings the window to the middle and enters it (the second
-            // click usually lands while the first is on its way in, above).
+            // Zoomed in or out, a double-click does the other click's move and enters it (the second
+            // click usually lands while the first is on its way in, above, where the first click's
+            // spot is the one kept).
             if event.clickCount >= 2, p.kind == .window {
                 dragging = nil
-                onHandoff?(p)
+                performWindowClick(p, at: screenPoint,
+                                   offset: CGPoint(x: worldPoint.x - p.worldRect.minX, y: worldPoint.y - p.worldRect.minY),
+                                   double: true)
                 return
             }
             // The press brings it to the front, with its group; a drag moves it.
@@ -2803,12 +2832,11 @@ final class CanvasView: NSView {
                 // With the clicks swapped a click brings it to the middle and a ⌘-click focuses it here.
                 onFocus?(d.proxy)
             case .window:
-                // Brought to the front on the press. Zoomed in or out, the click enters it at 1:1 right
-                // where it is, around the clicked spot; a double-click brings it to the middle instead.
-                // Using windows at any zoom with the clicks swapped, the click brings it to the middle
-                // (`CanvasController.clickEnter`) at once.
-                clickEntering = d.proxy
-                onClickEnter?(d.proxy, d.start, d.grabOffset)
+                // Brought to the front on the press. Zoomed in or out, the click enters it as
+                // `Settings.singleClickBehavior` says — in the middle, or at 1:1 around the clicked
+                // spot — held for a second click to do the other instead.
+                clickEntering = ClickEntering(proxy: d.proxy, point: d.start, offset: d.grabOffset)
+                performWindowClick(d.proxy, at: d.start, offset: d.grabOffset, double: false)
             }
         }
         dragging = nil

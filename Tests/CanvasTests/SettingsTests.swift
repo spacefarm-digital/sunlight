@@ -35,6 +35,38 @@ final class SettingsTests: XCTestCase {
         }
     }
 
+    func testClickAndSnapPreferencesDefaultAndRoundTrip() async {
+        await MainActor.run {
+            let defaults = UserDefaults.standard
+            let keys = ["singleClickBehavior", "windowSnapStrength"]
+            let saved = keys.map { defaults.object(forKey: $0) }
+            defer {
+                for (key, value) in zip(keys, saved) {
+                    if let value { defaults.set(value, forKey: key) }
+                    else { defaults.removeObject(forKey: key) }
+                }
+            }
+            keys.forEach { defaults.removeObject(forKey: $0) }
+            XCTAssertEqual(Settings.singleClickBehavior, .centerWindow)
+            XCTAssertEqual(Settings.windowSnapStrength, .strong)
+
+            for behavior in Settings.SingleClickBehavior.allCases {
+                Settings.singleClickBehavior = behavior
+                XCTAssertEqual(defaults.string(forKey: "singleClickBehavior"), behavior.rawValue)
+                XCTAssertEqual(Settings.singleClickBehavior, behavior)
+            }
+            for strength in Settings.WindowSnapStrength.allCases {
+                Settings.windowSnapStrength = strength
+                XCTAssertEqual(defaults.string(forKey: "windowSnapStrength"), strength.rawValue)
+                XCTAssertEqual(Settings.windowSnapStrength, strength)
+            }
+            defaults.set("invalid", forKey: "singleClickBehavior")
+            defaults.set("invalid", forKey: "windowSnapStrength")
+            XCTAssertEqual(Settings.singleClickBehavior, .centerWindow)
+            XCTAssertEqual(Settings.windowSnapStrength, .strong)
+        }
+    }
+
     /// The Settings window's pictures run only while some of it can be seen: hidden with the app, closed
     /// or wholly covered, they hold (`SettingsWindowController.isOnScreen`).
     func testSettingsIsOnScreenOnlyWhenOrderedInAndNotHidden() {
