@@ -102,6 +102,11 @@ struct Display: Equatable, Sendable {
 }
 
 extension Camera {
+    /// Display rearrangement translates the world itself, independently of zoom.
+    func shifted(by dx: CGFloat, _ dy: CGFloat) -> Camera {
+        Camera(origin: CGPoint(x: origin.x + dx, y: origin.y + dy), zoom: zoom)
+    }
+
     /// The same camera seen from global coordinates rather than from a view whose top-left is at
     /// `viewOrigin` (a display's origin): `toScreen` gives global points, `toWorld` takes them. What a
     /// real window's frame, a posted event or the Dock add-on's transform go through.

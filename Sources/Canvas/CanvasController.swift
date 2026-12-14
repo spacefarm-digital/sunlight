@@ -8320,6 +8320,7 @@ final class CanvasController {
     func startOver() {
         for id in Array(proxies.keys) + Array(away.keys) { letGo(of: id) }
         lastActiveProxy = nil
+        lastOneToOne = nil
         didInitialFit = false
         view.set(camera: homeCamera)
         scheduleDiff(after: 0.3)
@@ -8356,9 +8357,10 @@ final class CanvasController {
                 p.shift(by: dx, dy)
                 p.tile = nil
             }
-            var c = view.camera
-            c.origin = CGPoint(x: c.origin.x + dx, y: c.origin.y + dy)
-            view.set(camera: c)
+            // Return reads and new arrivals use the saved 1:1 cameras, even during a zoom.
+            enteredCamera = enteredCamera?.shifted(by: dx, dy)
+            lastOneToOne = lastOneToOne?.shifted(by: dx, dy)
+            view.set(camera: view.camera.shifted(by: dx, dy))
         }
         lastFrame = nil
         parked.removeAll()
