@@ -28,6 +28,15 @@ enum PositionOwner: Equatable {
 /// dropped, what follows a move) stays with the controller; the decision lives here, where a test can
 /// reach it.
 enum WindowSync {
+    enum Preview: Equatable { case create, reuse, discard }
+
+    /// The listing may have claimed this ID while ScreenCaptureKit was enumerating windows.
+    static func preview(pid: pid_t, existing: pid_t?, away: Bool, current: Bool) -> Preview {
+        guard current, !away else { return .discard }
+        guard let existing else { return .create }
+        return existing == pid ? .reuse : .discard
+    }
+
     /// What a listing does with one window's native frame.
     enum Verdict: Equatable {
         /// Nothing: the frame is the canvas's own output, unchanged, meaningless, or stale.

@@ -86,4 +86,16 @@ final class WindowSyncTests: XCTestCase {
         XCTAssertEqual(WindowSync.appFrameSource(listed: drawn, kept: drawn, worldSize: world, usedWhereDrawn: false), .accessibility)
         XCTAssertEqual(WindowSync.appFrameSource(listed: drawn, kept: resized, worldSize: world, usedWhereDrawn: false), .accessibility)
     }
+
+    func testCaptureResultReusesAPreviewInstalledDuringEnumeration() {
+        XCTAssertEqual(WindowSync.preview(pid: 8, existing: nil, away: false, current: true), .create)
+        XCTAssertEqual(WindowSync.preview(pid: 8, existing: 8, away: false, current: true), .reuse)
+    }
+
+    func testLateCaptureCannotReplaceOrResurrectAWindow() {
+        XCTAssertEqual(WindowSync.preview(pid: 8, existing: 9, away: false, current: true), .discard)
+        XCTAssertEqual(WindowSync.preview(pid: 8, existing: nil, away: true, current: true), .discard)
+        XCTAssertEqual(WindowSync.preview(pid: 8, existing: nil, away: false, current: false), .discard)
+        XCTAssertEqual(WindowSync.preview(pid: 8, existing: 8, away: false, current: false), .discard)
+    }
 }

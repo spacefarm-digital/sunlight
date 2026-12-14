@@ -130,8 +130,14 @@ final class CanvasController {
     private static let sweepQueue = DispatchQueue(label: "canvas.ax.sweep", qos: .utility)
     /// How often a window closed by its app but still listed is looked up again in its app's windows.
     static let closedRecheck: CFTimeInterval = 2
+    private var windowFocus = WindowFocus()
     /// The window we handed off to; nil while the canvas is in front.
-    private var activeProxy: WindowProxy? { didSet { if (oldValue == nil) != (activeProxy == nil) { updateMinimap() } } }
+    private var activeProxy: WindowProxy? {
+        didSet {
+            windowFocus.advance()
+            if (oldValue == nil) != (activeProxy == nil) { updateMinimap() }
+        }
+    }
     private var lastActiveProxy: WindowProxy?
     /// The view camera the entered window's app was placed at (`enter`): what its windows' native frames
     /// are read against on the way back, whatever the camera is doing by then.
@@ -218,7 +224,7 @@ final class CanvasController {
     private var expectedActivationPID: pid_t = 0
     private var expectedActivationTimeout: DispatchWorkItem?
     /// An app that became active with no window yet; absorbed as soon as it shows one.
-    private var pendingAbsorbPID: pid_t = 0
+    private var pendingAbsorbPID: pid_t { windowFocus.pendingPID }
     private var pendingTimer: Timer?
     /// An app launched from the canvas (the Dock, Spotlight, a URL…): its windows belong behind the
     /// canvas, so its own activations are answered by bringing the canvas back, not by entering it — until
@@ -2956,11 +2962,12 @@ final class CanvasController {
     /// Creates the proxy for a window that appeared since the last sync (ScreenCaptureKit lags window
     /// creation by a beat, hence the retries). Nil if the window isn't canvas material. No stream: this
     /// is the absorb path, and the window is in front.
-    private func ensureProxy(windowID: CGWindowID, pid: pid_t, camera viewCamera: Camera) async -> WindowProxy? {
+    private func ensureProxy(windowID: CGWindowID, pid: pid_t, camera viewCamera: Camera, focus: UInt64) async -> WindowProxy? {
+        guard windowFocus.revision == focus else { return nil }
+        if let p = proxies[windowID] { return p.pid == pid ? p : nil }
+        if let p = away[windowID] { return p.pid == pid ? comeBack(p) : nil }
         let camera = global(viewCamera)
-        if let p = away[windowID] { return comeBack(p) }
         if renderer == .realWindows {
-            if let p = proxies[windowID] { return p }
             guard let w = WindowList.onScreen().first(where: { $0.id == windowID && $0.pid == pid }),
                   isCanvasMaterial(w) else { return nil }
             let p = register(WindowProxy(info: w, camera: camera, scale: scale))
@@ -2969,12 +2976,24 @@ final class CanvasController {
             if !attachIfChild(p, native: w.bounds) { noteArrived([p]) }
             return p
         }
+        let revision = rendererRevision
         for attempt in 0..<3 {
-            if let p = proxies[windowID] { return p }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else {
-                return nil
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard rendererRevision == revision, windowFocus.revision == focus else { return nil }
+                if let p = proxies[windowID] { return p.pid == pid ? p : nil }
             }
-            if let w = content.windows.first(where: { $0.windowID == windowID }) {
+            let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            // A listing or another focus request may have installed the preview during the await.
+            let current = rendererRevision == revision && renderer == .capture && !configuringRenderer && windowFocus.revision == focus
+            let existing = proxies[windowID]
+            switch WindowSync.preview(pid: pid, existing: existing?.pid, away: away[windowID] != nil, current: current) {
+            case .discard: return nil
+            case .reuse: return existing
+            case .create: break
+            }
+            guard let content else { return nil }
+            if let w = content.windows.first(where: { $0.windowID == windowID && $0.owningApplication?.processID == pid }) {
                 guard isCanvasMaterial(w) else { return nil }
                 let p = register(WindowProxy(window: w, camera: camera, scale: scale))
                 proxies[windowID] = p
@@ -2982,7 +3001,6 @@ final class CanvasController {
                 noteArrived([p])
                 return p
             }
-            if attempt < 2 { try? await Task.sleep(for: .milliseconds(150)) }
         }
         return nil
     }
@@ -6732,6 +6750,7 @@ final class CanvasController {
         // Desktop, See All, a placement, the wish for the front itself) is off, or it would bring the
         // canvas back over the app the moment it was in front.
         dropPendingCanvasWork()
+        clearPending()
         leaveEntered(reconcile: true)
         // The app's focused window, and what the canvas needs to know of it (`AXReading`), asked off the
         // main thread: an app slow to answer Accessibility (one still launching, one that is busy) held
@@ -6902,7 +6921,7 @@ final class CanvasController {
         if windowWait.begin(pid: pid, now: CACurrentMediaTime()) {
             Log.note("Absorb: pid \(pid) has no window yet, waiting")
         }
-        pendingAbsorbPID = pid
+        windowFocus.wait(for: pid)
         env?.watcher.observe(pid: pid, window: nil)
         takeListedWindow(of: pid)
         // Accessibility notifications don't flow from an app that is still launching; poll as well.
@@ -6940,7 +6959,7 @@ final class CanvasController {
     /// The wait is over. `keepingClock` for an attempt that may yet come back to waiting on the same
     /// app: the looks stop, the clock runs on.
     private func clearPending(keepingClock: Bool = false) {
-        pendingAbsorbPID = 0
+        windowFocus.clearWait()
         pendingTimer?.invalidate()
         pendingTimer = nil
         if !keepingClock { windowWait.end() }
@@ -6961,6 +6980,7 @@ final class CanvasController {
         }
         guard !pendingAsking else { return }
         pendingAsking = true
+        let revision = windowFocus.revision
         AXQueue.interactive.async { [weak self] in
             let focused = AXWindow.focusedWindow(pid: pid)
             let read = focused.map { AXReading(asking: $0) }
@@ -6968,7 +6988,8 @@ final class CanvasController {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.pendingAsking = false
-                    guard self.pendingAbsorbPID == pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                    guard self.windowFocus.isWaiting(for: pid, read: revision),
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                     if let focused, let read {
                         self.absorb(window: focused, read: read)
                     } else if let found = self.frontKnownWindow(of: pid), found.proxy.pip == nil {
@@ -7020,15 +7041,14 @@ final class CanvasController {
     }
 
     /// `absorb(window:)`, its reads of the app done on the Accessibility queue first, so a slow app holds
-    /// up nothing on the main thread. The window is absorbed only if it is still wanted when the reads
-    /// come back: the app still waited on, or the entered one.
-    private func absorbAfterReading(_ ax: AXWindow) {
+    /// up nothing on the main thread. Only the latest focus of the app still awaited counts.
+    private func absorbAfterReading(_ ax: AXWindow, revision: UInt64) {
         let pid = ax.pid
         AXQueue.interactive.async { [weak self] in
             let read = AXReading(asking: ax)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.pendingAbsorbPID == pid || self.activeProxy?.pid == pid else { return }
+                    guard let self, self.windowFocus.isWaiting(for: pid, read: revision) else { return }
                     self.absorb(window: ax, read: read)
                 }
             }
@@ -7081,19 +7101,19 @@ final class CanvasController {
         // kept there, see `keepOnCanvas`): snap to 1:1 around where the user was looking and put the new
         // proxy under the real window there. The wait's clock runs on: a window that can't have a proxy
         // (an overlay the app names as focused) brings the wait straight back, and it is the same wait.
+        // Stop polling, but keep routing focus changes until this window is actually entered.
         clearPending(keepingClock: true)
+        let revision = windowFocus.wait(for: ax.pid)
+        env?.watcher.observe(pid: ax.pid, window: nil)
         let target = Camera(center: view.camera.center(viewSize: view.bounds.size), zoom: 1, viewSize: view.bounds.size)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let stillFront = { NSWorkspace.shared.frontmostApplication?.processIdentifier == ax.pid }
-            guard let p = await self.ensureProxy(windowID: id, pid: ax.pid, camera: target) else {
-                if stillFront() { self.waitForWindow(of: ax.pid) }
-                return
-            }
-            // The world may have moved on while we waited.
-            guard stillFront(), let real = ax.frame else { return }
+            let proxy = await self.ensureProxy(windowID: id, pid: ax.pid, camera: target, focus: revision)
+            guard self.windowFocus.isWaiting(for: ax.pid, read: revision) else { return }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ax.pid else { return self.clearPending() }
+            guard let p = proxy, let real = ax.frame else { return self.waitForWindow(of: ax.pid) }
             self.view.set(camera: target)
-            if self.placeInFront(p, real: real, near: self.lastInView) { return self.windowWait.end(for: ax.pid) }
+            if self.placeInFront(p, real: real, near: self.lastInView) { return self.clearPending() }
             self.adopt(p, ax: ax, real: real)
         }
     }
@@ -7169,12 +7189,14 @@ final class CanvasController {
     /// Focus moved to another window of the entered app (⌘`, a click on a sibling, ⌘N): it becomes
     /// the entered window. The camera stays at 1:1, so the proxy just re-anchors under the real window.
     func focusedWindowChanged(pid: pid_t, element: AXUIElement) {
+        guard pid == pendingAbsorbPID || pid == activeProxy?.pid else { return }
+        // Advance before filtering out the entered window. Its focus may have just returned.
+        let revision = windowFocus.advance()
         let ax = AXWindow(element: element, pid: pid)
         if pid == pendingAbsorbPID {
-            absorbAfterReading(ax)
+            absorbAfterReading(ax, revision: revision)
             return
         }
-        guard pid == activeProxy?.pid else { return }
         // The window's id, frame and state come from the app, off the main thread (an app putting up a
         // sheet or a window answers late, and the canvas waited for it here); the switch goes ahead
         // only if the app is still the entered one, on another window, when they come back.
@@ -7184,7 +7206,8 @@ final class CanvasController {
             let read = AXReading(id: id, frame: ax.frame, fullScreen: ax.isFullScreen)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.activeProxy?.pid == pid, self.activeProxy?.windowID != id else { return }
+                    guard let self, self.activeProxy?.pid == pid,
+                          self.windowFocus.shouldEnter(id, current: self.activeProxy?.windowID, read: revision) else { return }
                     self.focusedWindowChanged(to: ax, id: id, read: read)
                 }
             }
@@ -7210,9 +7233,12 @@ final class CanvasController {
             adoptSibling(p, ax: ax, real: real)
         } else {
             let camera = view.camera
+            let revision = windowFocus.revision
             Task { @MainActor [weak self] in
-                guard let self, let p = await self.ensureProxy(windowID: id, pid: pid, camera: camera) else { return }
-                guard self.activeProxy?.pid == pid, let real = ax.frame else { return }
+                guard let self, let p = await self.ensureProxy(windowID: id, pid: pid, camera: camera, focus: revision) else { return }
+                guard self.activeProxy?.pid == pid,
+                      self.windowFocus.shouldEnter(id, current: self.activeProxy?.windowID, read: revision),
+                      let real = ax.frame else { return }
                 self.adoptSibling(p, ax: ax, real: real)
             }
         }
@@ -7247,12 +7273,13 @@ final class CanvasController {
         // Prefer whatever the app focuses; fall back to the window that just appeared. Asked off the
         // main thread: the app has just made a window and is often busy with it.
         let created = AXWindow(element: element, pid: pid)
+        let revision = windowFocus.revision
         AXQueue.interactive.async { [weak self] in
             let ax = AXWindow.focusedWindow(pid: pid) ?? created
             let read = AXReading(asking: ax)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.pendingAbsorbPID == pid else { return }
+                    guard let self, self.windowFocus.isWaiting(for: pid, read: revision) else { return }
                     self.absorb(window: ax, read: read)
                 }
             }
@@ -7550,11 +7577,13 @@ final class CanvasController {
         }
         guard !WindowList.isOnScreen(p.windowID) else { return }
         let pid = p.pid
+        let revision = windowFocus.revision
         AXQueue.interactive.async { [weak self] in
             let focused = AXWindow.focusedWindow(pid: pid)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.activeProxy?.pid == pid, !NSApp.isActive else { return }
+                    guard let self, self.windowFocus.revision == revision,
+                          self.activeProxy?.pid == pid, !NSApp.isActive else { return }
                     if let focused {
                         self.focusedWindowChanged(pid: pid, element: focused.element)
                     } else {
